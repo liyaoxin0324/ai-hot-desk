@@ -1,0 +1,870 @@
+[
+  {
+    "id": "rss:therundown-ai",
+    "name": "The Rundown AI",
+    "url": "https://www.therundown.ai/feed",
+    "category": "digest",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-aws-machine-learning-blog",
+    "name": "AWS Machine Learning Blog",
+    "url": "https://aws.amazon.com/blogs/machine-learning/feed/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-github-blog-ai-and-ml",
+    "name": "GitHub Blog · AI & ML",
+    "url": "https://github.blog/ai-and-ml/feed/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-google-research",
+    "name": "Google Research",
+    "url": "https://research.google/blog/rss/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-microsoft-research",
+    "name": "Microsoft Research",
+    "url": "https://www.microsoft.com/en-us/research/feed/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-mistral-ai",
+    "name": "Mistral AI",
+    "url": "https://mistral.ai/news/rss",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-nvidia-blog",
+    "name": "NVIDIA Blog",
+    "url": "https://blogs.nvidia.com/feed/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:deepmind-google-blog",
+    "name": "Google DeepMind",
+    "url": "https://deepmind.google/blog/rss.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:official-googleai",
+    "name": "Google AI Blog",
+    "url": "https://blog.google/technology/ai/rss/",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:openai-com-news",
+    "name": "OpenAI News",
+    "url": "https://openai.com/news/rss.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-allenai-news",
+    "name": "Ai2 News",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/allenai-news.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-anthropic-news",
+    "name": "Anthropic News",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/anthropic-news.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-anthropic-research",
+    "name": "Anthropic Research",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/anthropic-research.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-claude-news",
+    "name": "Claude News",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/claude-news.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-mistral-news",
+    "name": "Mistral News",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/mistral-news.xml",
+    "category": "lab-official",
+    "language": "en"
+  },
+  {
+    "id": "rss:wechat-deepseek",
+    "name": "DeepSeek 官方",
+    "url": "https://wechat2rss.bestblogs.dev/feed/1709da4f538d4ce4fb6d7a8ba1a5a1c297919601.xml",
+    "category": "lab-official",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-hunyuan",
+    "name": "腾讯混元官方",
+    "url": "https://wechat2rss.bestblogs.dev/feed/306ce19a1ca590c9c2df781789e828d1acfa1356.xml",
+    "category": "lab-official",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-zhipu",
+    "name": "智谱官方",
+    "url": "https://wechat2rss.bestblogs.dev/feed/433d2134dca54d80804daf32e8be546155be3300.xml",
+    "category": "lab-official",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-jiqizhixin-xlab",
+    "name": "机器之心",
+    "url": "https://wechat2rss.xlab.app/feed/51e92aad2728acdd1fda7314be32b16639353001.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-liangziwei",
+    "name": "量子位",
+    "url": "https://decemberpei.cyou/rssbox/wechat-liangziwei.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-xinzhiyuan-xlab",
+    "name": "新智元",
+    "url": "https://wechat2rss.xlab.app/feed/ede30346413ea70dbef5d485ea5cbb95cca446e7.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:baoyu-io",
+    "name": "宝玉的分享",
+    "url": "https://baoyu.io/feed.xml",
+    "category": "community",
+    "language": "zh"
+  },
+  {
+    "id": "rss:infoq-cn",
+    "name": "InfoQ 中文",
+    "url": "https://www.infoq.cn/feed",
+    "category": "dev",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news-all",
+    "name": "AIHOT 全部动态",
+    "url": "https://aihot.news/feed/all.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news-daily",
+    "name": "AIHOT 日报",
+    "url": "https://aihot.news/feed/daily.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news-full",
+    "name": "AIHOT 全文",
+    "url": "https://aihot.news/feed/full.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news-picks",
+    "name": "AIHOT 编辑精选",
+    "url": "https://aihot.news/feed.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:huggingface-blog",
+    "name": "Hugging Face Blog",
+    "url": "https://huggingface.co/blog/feed.xml",
+    "category": "lab",
+    "language": "en"
+  },
+  {
+    "id": "rss:openai-blog",
+    "name": "OpenAI Blog",
+    "url": "https://openai.com/blog/rss.xml",
+    "category": "lab",
+    "language": "en"
+  },
+  {
+    "id": "rss:bair-berkeley-edu-blog",
+    "name": "BAIR Blog",
+    "url": "https://bair.berkeley.edu/blog/feed.xml",
+    "category": "lab-blog",
+    "language": "en"
+  },
+  {
+    "id": "rss:huggingface-co-blog",
+    "name": "Hugging Face Blog",
+    "url": "https://huggingface.co/blog/feed.xml",
+    "category": "lab-blog",
+    "language": "en"
+  },
+  {
+    "id": "rss:news-mit-edu-topic-mitartificial-intelligence2-rss",
+    "name": "MIT News AI",
+    "url": "https://news.mit.edu/topic/mitartificial-intelligence2-rss.xml",
+    "category": "lab-blog",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-cohere-blog",
+    "name": "Cohere Blog",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/cohere-blog.xml",
+    "category": "lab-blog",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-ars-technica-ai",
+    "name": "Ars Technica · AI",
+    "url": "https://arstechnica.com/ai/feed/",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-mit-technology-review-ai",
+    "name": "MIT Technology Review · AI",
+    "url": "https://www.technologyreview.com/topic/artificial-intelligence/feed",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-techcrunch-ai",
+    "name": "TechCrunch · AI",
+    "url": "https://techcrunch.com/category/artificial-intelligence/feed/",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-the-decoder",
+    "name": "The Decoder",
+    "url": "https://the-decoder.com/feed/",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:axios",
+    "name": "Axios",
+    "url": "https://www.axios.com/feeds/feed.rss",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:engadget",
+    "name": "Engadget",
+    "url": "https://www.engadget.com/rss.xml",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:marktechpost",
+    "name": "MarkTechPost",
+    "url": "https://www.marktechpost.com/feed/",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:mit-tech-review-ai",
+    "name": "MIT Technology Review · AI",
+    "url": "https://www.technologyreview.com/topic/artificial-intelligence/feed",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:semafor",
+    "name": "Semafor",
+    "url": "https://www.semafor.com/rss.xml",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:siliconangle",
+    "name": "SiliconANGLE",
+    "url": "https://siliconangle.com/feed/",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:the-information",
+    "name": "The Information",
+    "url": "https://www.theinformation.com/feed",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:theverge-com-ai-artificial-intelligence",
+    "name": "The Verge AI",
+    "url": "https://theverge.com/rss/ai-artificial-intelligence/index.xml",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:wired-ai",
+    "name": "Wired · AI",
+    "url": "https://www.wired.com/feed/tag/ai/latest/rss",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:zdnet-ai",
+    "name": "ZDNet · AI",
+    "url": "https://www.zdnet.com/topic/artificial-intelligence/rss.xml",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-cat-models",
+    "name": "AIHOT 模型分类",
+    "url": "https://aihot.news/feed/category/ai-models.xml",
+    "category": "model",
+    "language": "zh"
+  },
+  {
+    "id": "rss:ahead-of-ai",
+    "name": "Ahead of AI (Sebastian Raschka)",
+    "url": "https://magazine.sebastianraschka.com/feed",
+    "category": "newsletter",
+    "language": "en"
+  },
+  {
+    "id": "rss:interconnects",
+    "name": "Interconnects (Nathan Lambert)",
+    "url": "https://www.interconnects.ai/feed",
+    "category": "newsletter",
+    "language": "en"
+  },
+  {
+    "id": "rss:ieee-spectrum-ai",
+    "name": "IEEE Spectrum · AI",
+    "url": "https://spectrum.ieee.org/feeds/topic/artificial-intelligence.rss",
+    "category": "paper",
+    "language": "en"
+  },
+  {
+    "id": "rss:wechat-paperweekly",
+    "name": "PaperWeekly",
+    "url": "https://decemberpei.cyou/rssbox/wechat-paperweekly.xml",
+    "category": "paper",
+    "language": "zh"
+  },
+  {
+    "id": "rss:latent-space",
+    "name": "Latent Space",
+    "url": "https://www.latent.space/feed",
+    "category": "podcast",
+    "language": "en"
+  },
+  {
+    "id": "rss:lex-fridman",
+    "name": "Lex Fridman Podcast",
+    "url": "https://lexfridman.com/feed/podcast/",
+    "category": "podcast",
+    "language": "en"
+  },
+  {
+    "id": "rss:practical-ai",
+    "name": "Practical AI",
+    "url": "https://changelog.com/practicalai/feed",
+    "category": "podcast",
+    "language": "en"
+  },
+  {
+    "id": "rss:twiml-ai",
+    "name": "The TWIML AI Podcast",
+    "url": "https://twimlai.com/feed/podcast/",
+    "category": "podcast",
+    "language": "en"
+  },
+  {
+    "id": "rss:sspai",
+    "name": "少数派",
+    "url": "https://sspai.com/feed",
+    "category": "product",
+    "language": "zh"
+  },
+  {
+    "id": "rss:arxiv-cs-ai",
+    "name": "arXiv cs.AI",
+    "url": "http://export.arxiv.org/rss/cs.AI",
+    "category": "research",
+    "language": "en"
+  },
+  {
+    "id": "rss:arxiv-cs-cl",
+    "name": "arXiv cs.CL",
+    "url": "http://export.arxiv.org/rss/cs.CL",
+    "category": "research",
+    "language": "en"
+  },
+  {
+    "id": "rss:arxiv-cs-lg",
+    "name": "arXiv cs.LG",
+    "url": "http://export.arxiv.org/rss/cs.LG",
+    "category": "research",
+    "language": "en"
+  },
+  {
+    "id": "rss:36kr",
+    "name": "36氪",
+    "url": "https://36kr.com/feed",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news",
+    "name": "AIHOT 全站",
+    "url": "https://aihot.news/feed/all.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:daily-juya-uk",
+    "name": "AI日报 juya",
+    "url": "https://daily.juya.uk/rss.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:decemberpei-cyou-rssbox-wechat-aiqianxian",
+    "name": "AI前线",
+    "url": "https://decemberpei.cyou/rssbox/wechat-aiqianxian.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:decemberpei-cyou-rssbox-wechat-liangziwei",
+    "name": "量子位",
+    "url": "https://decemberpei.cyou/rssbox/wechat-liangziwei.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:hex2077-dev-rss-zh-cn",
+    "name": "何夕2077 AI 深度信号",
+    "url": "https://hex2077.dev/rss-zh-CN.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:qbitai",
+    "name": "量子位",
+    "url": "https://www.qbitai.com/feed",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-aiqianxian",
+    "name": "AI前线",
+    "url": "https://decemberpei.cyou/rssbox/wechat-aiqianxian.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-jiqizhixin-bestblogs",
+    "name": "机器之心",
+    "url": "https://wechat2rss.bestblogs.dev/feed/8d97af31b0de9e48da74558af128a4673d78c9a3.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-shenkeji",
+    "name": "DeepTech深科技",
+    "url": "https://decemberpei.cyou/rssbox/wechat-shenkeji.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat2rss-xlab-app-51e92aad2728acdd1fda7314be32b16639353001",
+    "name": "机器之心",
+    "url": "https://wechat2rss.xlab.app/feed/51e92aad2728acdd1fda7314be32b16639353001.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat2rss-xlab-app-ede30346413ea70dbef5d485ea5cbb95cca446e7",
+    "name": "新智元",
+    "url": "https://wechat2rss.xlab.app/feed/ede30346413ea70dbef5d485ea5cbb95cca446e7.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:baoyu-s",
+    "name": "宝玉的分享（短）",
+    "url": "https://s.baoyu.io/feed.xml",
+    "category": "community",
+    "language": "zh"
+  },
+  {
+    "id": "rss:leovan-me",
+    "name": "范叶亮的博客",
+    "url": "https://leovan.me/cn/index.xml",
+    "category": "dev",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wangyi-ai",
+    "name": "Yi's blog",
+    "url": "https://wangyi.ai/atom.xml",
+    "category": "dev",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-news-weekly",
+    "name": "AIHOT 周报",
+    "url": "https://aihot.news/feed/weekly.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:cf-ai-insight-daily",
+    "name": "CloudFlare AI 资讯日报",
+    "url": "https://justlovemaki.github.io/CloudFlare-AI-Insight-Daily/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:dailydawn-feed-xml",
+    "name": "DailyDawn RSS",
+    "url": "https://dailydawn.dev/feed.xml",
+    "category": "digest",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-ai-rss-feeds-news",
+    "name": "AI RSS Feeds News",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/ai-rss-feeds-news.xml",
+    "category": "digest",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-ai-rss-feeds-tldr-ai",
+    "name": "TLDR AI",
+    "url": "https://raw.githubusercontent.com/alan-turing-institute/ai-rss-feeds/refs/heads/main/feeds/tldr-ai.xml",
+    "category": "digest",
+    "language": "en"
+  },
+  {
+    "id": "rss:rss-beehiiv-com-2r3c6bt5wj",
+    "name": "The Rundown AI",
+    "url": "https://rss.beehiiv.com/feeds/2R3C6Bt5wj.xml",
+    "category": "digest",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-import-ai",
+    "name": "Import AI",
+    "url": "https://importai.substack.com/feed",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-demo-latent-space",
+    "name": "Latent Space",
+    "url": "https://www.latent.space/feed",
+    "category": "media",
+    "language": "en"
+  },
+  {
+    "id": "rss:ainewslog-com",
+    "name": "AI Daily (ainewslog)",
+    "url": "https://ainewslog.com/rss.xml",
+    "category": "mixed",
+    "language": "en"
+  },
+  {
+    "id": "rss:hnrss-org-frontpage",
+    "name": "Hacker News Front Page",
+    "url": "https://hnrss.org/frontpage",
+    "category": "mixed",
+    "language": "en"
+  },
+  {
+    "id": "rss:aihot-cat-industry",
+    "name": "AIHOT 行业分类",
+    "url": "https://aihot.news/feed/category/industry.xml",
+    "category": "news",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-cat-paper",
+    "name": "AIHOT 论文分类",
+    "url": "https://aihot.news/feed/category/paper.xml",
+    "category": "paper",
+    "language": "zh"
+  },
+  {
+    "id": "rss:decemberpei-cyou-rssbox-wechat-paperweekly",
+    "name": "PaperWeekly",
+    "url": "https://decemberpei.cyou/rssbox/wechat-paperweekly.xml",
+    "category": "paper",
+    "language": "en"
+  },
+  {
+    "id": "rss:raw-githubusercontent-com-huangboming-huggingface-da-fee02501",
+    "name": "HF Daily Papers",
+    "url": "https://raw.githubusercontent.com/huangboming/huggingface-daily-paper-feed/refs/heads/main/feed.xml",
+    "category": "paper",
+    "language": "en"
+  },
+  {
+    "id": "rss:wechat-ai-cv-xlab",
+    "name": "我爱计算机视觉",
+    "url": "https://wechat2rss.xlab.app/feed/b81ffcfff1107b5265cd7e39de610dc7ca72caf4.xml",
+    "category": "paper",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-jisuanjishijuelife",
+    "name": "计算机视觉life",
+    "url": "https://decemberpei.cyou/rssbox/wechat-jisuanjishijuelife.xml",
+    "category": "paper",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-jizhijvlebu",
+    "name": "集智俱乐部",
+    "url": "https://decemberpei.cyou/rssbox/wechat-jizhijvlebu.xml",
+    "category": "paper",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-cat-products",
+    "name": "AIHOT 产品分类",
+    "url": "https://aihot.news/feed/category/ai-products.xml",
+    "category": "product",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-jiqizhixin-decemberpei",
+    "name": "机器之心",
+    "url": "https://decemberpei.cyou/rssbox/wechat-jiqizhixin.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-xinzhiyuan-decemberpei",
+    "name": "新智元",
+    "url": "https://decemberpei.cyou/rssbox/wechat-xinzhiyuan.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:wechat-xixiaoyaokejishuo",
+    "name": "夕小瑶科技说",
+    "url": "https://decemberpei.cyou/rssbox/wechat-xixiaoyaokejishuo.xml",
+    "category": "zh-media",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-cat-opinion",
+    "name": "AIHOT 观点分类",
+    "url": "https://aihot.news/feed/category/opinion.xml",
+    "category": "community",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-cat-tip",
+    "name": "AIHOT 教程分类",
+    "url": "https://aihot.news/feed/category/tip.xml",
+    "category": "dev",
+    "language": "zh"
+  },
+  {
+    "id": "rss:ai-hubtoday",
+    "name": "ai.hubtoday",
+    "url": "https://ai.hubtoday.app/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:aihot-news-monthly",
+    "name": "AIHOT 月报",
+    "url": "https://aihot.news/feed/monthly.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:daily-ai225",
+    "name": "daily.ai225",
+    "url": "https://daily.ai225.com/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:hex2077",
+    "name": "hex2077 AI 日刊",
+    "url": "https://hex2077.dev/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:podrss-1874",
+    "name": "podrss AI 播报",
+    "url": "https://podrss.1874.run/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "rss:unclejoeyao-ai-daily",
+    "name": "unclejoeyao AI 早报",
+    "url": "https://unclejoeyao666.github.io/ai-daily-news/rss.xml",
+    "category": "digest",
+    "language": "zh"
+  },
+  {
+    "id": "atom:github-ai-ribao-commits",
+    "name": "ai-ribao Commits",
+    "url": "https://github.com/siweimidu/ai-ribao/commits.atom",
+    "category": "dev",
+    "language": "en"
+  },
+  {
+    "id": "atom:github-ai-ribao-releases",
+    "name": "ai-ribao Releases",
+    "url": "https://github.com/siweimidu/ai-ribao/releases.atom",
+    "category": "dev",
+    "language": "en"
+  },
+  {
+    "id": "atom:github-horizon-commits",
+    "name": "Horizon Commits",
+    "url": "https://github.com/siweimidu/Horizon/commits.atom",
+    "category": "dev",
+    "language": "en"
+  },
+  {
+    "id": "atom:github-horizon-releases",
+    "name": "Horizon Releases",
+    "url": "https://github.com/siweimidu/Horizon/releases.atom",
+    "category": "dev",
+    "language": "en"
+  },
+  {
+    "id": "rss:developer-nvidia-com-tag-cuda",
+    "name": "NVIDIA Developer CUDA blog",
+    "url": "https://developer.nvidia.com/blog/tag/cuda/feed",
+    "category": "example",
+    "language": "en"
+  },
+  {
+    "id": "rss:lwn-net-headlines-full-text",
+    "name": "LWN full text",
+    "url": "https://lwn.net/headlines/full_text?key=${LWN_KEY}",
+    "category": "example",
+    "language": "en"
+  },
+  {
+    "id": "rss:seangoedecke-com",
+    "name": "Sean Goedecke",
+    "url": "https://seangoedecke.com/rss.xml",
+    "category": "example",
+    "language": "en"
+  },
+  {
+    "id": "rss:search-cnbc-com-combinedcms-view",
+    "name": "CNBC combined search",
+    "url": "https://search.cnbc.com/rs/search/combinedcms/view.xml?id=10000664&partnerId=wrss01",
+    "category": "example",
+    "language": "en"
+  },
+  {
+    "id": "rss:vllm-ai-blog",
+    "name": "vLLM Blog",
+    "url": "https://vllm.ai/blog/rss.xml",
+    "category": "example",
+    "language": "en"
+  },
+  {
+    "id": "rss:api-quantamagazine-org",
+    "name": "Quanta Magazine",
+    "url": "https://api.quantamagazine.org/feed",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:brendangregg-com-blog",
+    "name": "Brendan Gregg",
+    "url": "https://brendangregg.com/blog/rss.xml",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:css-tricks-com",
+    "name": "CSS-Tricks",
+    "url": "https://css-tricks.com/feed",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:hackaday-com",
+    "name": "Hackaday",
+    "url": "https://hackaday.com/feed",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:krebsonsecurity-com",
+    "name": "Krebs on Security",
+    "url": "https://krebsonsecurity.com/feed",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:lwn-net-headlines",
+    "name": "LWN.net headlines",
+    "url": "https://lwn.net/headlines/rss",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:mshibanami-github-io-githubtrendingrss-daily",
+    "name": "GitHub Trending RSS (mshibanami)",
+    "url": "https://mshibanami.github.io/GitHubTrendingRSS/daily/all.xml",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:nature-com-nature",
+    "name": "Nature",
+    "url": "https://nature.com/nature.rss",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:schneier-com",
+    "name": "Schneier on Security",
+    "url": "https://schneier.com/feed/atom",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:simonwillison-net-everything",
+    "name": "Simon Willison",
+    "url": "https://simonwillison.net/atom/everything",
+    "category": "preset",
+    "language": "en"
+  },
+  {
+    "id": "rss:wechat2rss-xlab-app-7131b577c61365cb47e81000738c10d872685908",
+    "name": "机器之心(wechat2rss 7131b577)",
+    "url": "https://wechat2rss.xlab.app/feed/7131b577c61365cb47e81000738c10d872685908.xml",
+    "category": "preset",
+    "language": "en"
+  }
+]

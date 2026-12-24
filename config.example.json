@@ -1,0 +1,9 @@
+{
+  "deepseek_api_key": "",
+  "deepseek_base_url": "https://api.deepseek.com/v1",
+  "deepseek_model": "deepseek-chat",
+  "weread_cookie": "",
+  "mps": [],
+  "poll_minutes": 30,
+  "report_hour": 8
+}

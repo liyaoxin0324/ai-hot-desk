@@ -1,0 +1,538 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""AI 热点助手 — 采集与分析核心模块（仅依赖 Python 标准库）
+
+由 desktop_app.py 调用；支持直接运行脚本时自适应路径，或用环境变量 AIHOT_DESK_HOME 指定数据目录。
+"""
+import concurrent.futures
+import html as html_mod
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+
+
+def _app_dir():
+    """exe 运行时取 exe 所在目录；源码运行时取脚本所在目录。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+BASE = os.environ.get("AIHOT_DESK_HOME") or _app_dir()
+
+
+def resource_path(name):
+    """优先读取数据目录下用户自定义的文件，否则回退到打包内置资源。"""
+    p = os.path.join(BASE, name)
+    if os.path.exists(p):
+        return p
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, name)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+CONFIG_PATH = os.path.join(BASE, "config.json")
+SOURCES_PATH = resource_path("sources.json")
+DATA_DIR = os.path.join(BASE, "data")
+DB_PATH = os.path.join(DATA_DIR, "desk.db")
+STATUS_PATH = os.path.join(DATA_DIR, "status.json")
+REPORT_DIR = os.path.join(DATA_DIR, "reports")
+LOG_PATH = os.path.join(DATA_DIR, "run.log")
+CST = timezone(timedelta(hours=8))
+
+DEFAULT_CFG = {
+    "deepseek_api_key": "",
+    "deepseek_base_url": "https://api.deepseek.com/v1",
+    "deepseek_model": "deepseek-chat",
+    "weread_cookie": "",
+    "mps": [],
+    "poll_minutes": 30,
+    "report_hour": 8,
+}
+
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(REPORT_DIR, exist_ok=True)
+
+LOCK = threading.Lock()
+STATUS = {
+    "state": "idle",
+    "step": "待启动",
+    "detail": "",
+    "started_at": None,
+    "updated_at": datetime.now(CST).isoformat(timespec="seconds"),
+    "counters": {},
+    "error": "",
+}
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def now_cst():
+    return datetime.now(CST)
+
+
+def log(step, detail="", state=None, counters=None):
+    with LOCK:
+        STATUS["step"] = step
+        STATUS["detail"] = detail
+        STATUS["updated_at"] = now_cst().isoformat(timespec="seconds")
+        if state:
+            STATUS["state"] = state
+        if counters:
+            STATUS["counters"].update(counters)
+        if state == "running" and not STATUS["started_at"]:
+            STATUS["started_at"] = STATUS["updated_at"]
+        if state in ("idle", "done", "error"):
+            STATUS["started_at"] = None
+    line = f"[{STATUS['updated_at']}] [{state or STATUS['state']}] {step} {detail}"
+    print(line, flush=True)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    try:
+        with open(STATUS_PATH, "w", encoding="utf-8") as f:
+            json.dump(STATUS, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+
+
+def get_cfg():
+    cfg = dict(DEFAULT_CFG)
+    cfg.update(load_json(CONFIG_PATH, {}))
+    return cfg
+
+
+def save_cfg(updates):
+    cfg = get_cfg()
+    cfg.update(updates)
+    save_json(CONFIG_PATH, cfg)
+    return cfg
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("""CREATE TABLE IF NOT EXISTS articles (
+        id TEXT PRIMARY KEY,
+        source TEXT, source_type TEXT, title TEXT, url TEXT,
+        published TEXT, summary TEXT, body TEXT, score REAL DEFAULT 0,
+        ai_related INTEGER DEFAULT 0, selected INTEGER DEFAULT 0,
+        created_at TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_created ON articles(created_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_selected ON articles(selected)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS mps (
+        id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2', enabled INTEGER DEFAULT 1
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, step TEXT, detail TEXT
+    )""")
+    conn.commit()
+    cfg = get_cfg()
+    for mp in cfg.get("mps", []):
+        conn.execute("INSERT OR IGNORE INTO mps(id,name,tier) VALUES(?,?,?)",
+                     (mp["id"], mp["name"], mp.get("tier", "T2")))
+    conn.commit()
+    conn.close()
+
+
+def http_get(url, headers=None, timeout=15):
+    hdrs = {"User-Agent": UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.read()
+
+
+def strip_tags(s):
+    s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", s or "", flags=re.S | re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html_mod.unescape(s)).strip()
+
+
+def weread_headers():
+    cfg = get_cfg()
+    return {
+        "Cookie": cfg.get("weread_cookie", ""),
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Origin": "https://weread.qq.com",
+        "Referer": "https://weread.qq.com/",
+    }
+
+
+def build_mp_link(review_id, book_id=""):
+    token = str(review_id or "").strip()
+    prefix = f"{book_id}_" if book_id else ""
+    if prefix and token.startswith(prefix):
+        token = token[len(prefix):]
+    elif "_" in token:
+        token = token.split("_")[-1]
+    token = token.replace("~", "_")
+    return "https://mp.weixin.qq.com/s/" + urllib.parse.quote(token, safe="")
+
+
+def extract_js_content(page_html):
+    m = re.search(r'id=["\']js_content["\'][^>]*>(.*?)</div>\s*(?:<script|</body>|$)',
+                  page_html or "", flags=re.S | re.I)
+    if not m:
+        m = re.search(r'id=["\']js_content["\'][^>]*>(.*)', page_html or "", flags=re.S | re.I)
+    return strip_tags(m.group(1)) if m else ""
+
+
+def collect_mp(mp):
+    """微信读书 cover 增量采集：每个号取最新一篇"""
+    mp_id, name = mp["id"], mp["name"]
+    url = "https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id})
+    try:
+        _, raw = http_get(url, weread_headers(), timeout=18)
+        data = json.loads(raw.decode("utf-8"))
+        if data.get("errCode") not in (None, 0):
+            return {"ok": False, "name": name, "err": f"errCode {data.get('errCode')}: {data.get('errMsg','')}"}
+        review_id = data.get("reviewId")
+        title = data.get("title") or ""
+        if not review_id or not title:
+            return {"ok": False, "name": name, "err": "未返回最新文章"}
+        art_id = "weread:" + review_id
+        link = build_mp_link(review_id, mp_id)
+        body = ""
+        try:
+            cu = "https://weread.qq.com/web/mp/content?" + urllib.parse.urlencode({"reviewId": review_id})
+            _, ch = http_get(cu, weread_headers(), timeout=20)
+            body = extract_js_content(ch.decode("utf-8", errors="ignore"))
+        except Exception as e:
+            body = ""
+            log("正文抓取失败（保留标题与链接）", f"{name}: {e}")
+        pub = now_cst().isoformat(timespec="seconds")
+        return {"ok": True, "name": name, "article": {
+            "id": art_id, "source": name, "source_type": "mp", "title": title,
+            "url": link, "published": pub, "summary": body[:220], "body": body[:20000],
+            "created_at": pub, "tier": mp.get("tier", "T2"),
+        }}
+    except Exception as e:
+        return {"ok": False, "name": name, "err": str(e)}
+
+
+SHELF_CACHE = {"ts": 0, "items": []}
+VERTICAL_WORDS = ("大模型", "AI", "人工智能", "程序员", "编程", "算法", "开发", "技术",
+                  "机器学习", "深度学习", "数据", "算力", "芯片", "代码", "极客")
+
+
+def guess_tier(name):
+    return "T1_5" if any(w.lower() in (name or "").lower() for w in VERTICAL_WORDS) else "T2"
+
+
+def weread_shelf_mps(force=False):
+    """读取微信读书书架中已关注的公众号（MP_WXS_ 开头的订阅书），带 60 秒缓存。"""
+    if not force and time.time() - SHELF_CACHE["ts"] < 60 and SHELF_CACHE["items"] is not None:
+        return SHELF_CACHE["items"]
+    url = "https://weread.qq.com/web/shelf/sync?" + urllib.parse.urlencode(
+        {"userVid": "", "synckey": 0, "lectureSynckey": 0})
+    try:
+        _, raw = http_get(url, weread_headers(), timeout=20)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        if data.get("errCode") or data.get("errcode") or (data.get("errMsg") and not data.get("books")):
+            raise RuntimeError(f"微信读书返回错误：{data.get('errMsg') or data.get('errCode')}（请检查 Cookie 是否过期）")
+        items = []
+        for b in data.get("books", []):
+            bid = str(b.get("bookId", ""))
+            if bid.startswith("MP_WXS_"):
+                items.append({"id": bid, "name": b.get("title") or bid})
+        SHELF_CACHE.update({"ts": time.time(), "items": items})
+        return items
+    except Exception as e:
+        raise RuntimeError(f"读取微信读书书架失败：{e}")
+
+
+def add_mp_records(records):
+    """把 [{id,name,tier}] 写入 mps 表，返回新增数量。"""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    n = 0
+    for r in records:
+        cur = conn.execute("INSERT OR IGNORE INTO mps(id,name,tier) VALUES(?,?,?)",
+                           (r["id"], r["name"], r.get("tier") or guess_tier(r["name"])))
+        n += cur.rowcount if cur.rowcount > 0 else 0
+    conn.commit()
+    conn.close()
+    return n
+
+
+def parse_feed(xml_bytes, source_name, max_items=5):
+    text = xml_bytes.decode("utf-8", errors="ignore")
+    text = re.sub(r"<\?xml[^>]*\?>", "", text, count=1)
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        m = re.search(r"<(rss|feed|rdf:RDF)[\s>]", text, re.I)
+        if not m:
+            return []
+        start = m.start()
+        end = text.rfind("</" + m.group(1) + ">")
+        if end < 0:
+            return []
+        try:
+            root = ET.fromstring(text[start:end + len(m.group(1)) + 3])
+        except ET.ParseError:
+            return []
+    tag = root.tag.lower()
+    entries = root.findall(".//item") if tag == "rss" else root.findall(".//{http://www.w3.org/2005/Atom}entry")
+    if not entries:
+        entries = root.findall(".//item") or root.findall(".//entry")
+    out = []
+    for e in entries[:max_items]:
+        def pick(*names):
+            for nm in names:
+                el = e.find(nm)
+                if el is not None and (el.text or "").strip():
+                    return el.text.strip()
+                for child in e:
+                    if child.tag.split("}")[-1].lower() == nm.lower():
+                        if child.text and child.text.strip():
+                            return child.text.strip()
+                        href = child.attrib.get("href")
+                        if href:
+                            return href
+            return ""
+        title = html_mod.unescape(strip_tags(pick("title")))
+        link = pick("link", "guid")
+        if link.startswith("http"):
+            pass
+        else:
+            link = pick("{http://www.w3.org/2005/Atom}link")
+        if not link.startswith("http"):
+            for child in e:
+                if child.tag.split("}")[-1].lower() == "link" and child.attrib.get("href", "").startswith("http"):
+                    link = child.attrib["href"]
+                    break
+        desc = strip_tags(pick("description", "summary", "content"))[:600]
+        pub = pick("pubDate", "published", "updated") or now_cst().isoformat(timespec="seconds")
+        if title and link.startswith("http"):
+            out.append({"id": "rss:" + link, "source": source_name, "source_type": "rss",
+                        "title": title, "url": link, "published": pub,
+                        "summary": desc, "body": desc, "created_at": pub, "tier": "T2"})
+    return out
+
+
+def fetch_one_rss(src):
+    try:
+        _, raw = http_get(src["url"], timeout=12)
+        return parse_feed(raw, src.get("name") or src["id"])
+    except Exception:
+        return []
+
+
+def insert_articles(items):
+    if not items:
+        return 0
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    n = 0
+    for a in items:
+        try:
+            cur = conn.execute("""INSERT OR IGNORE INTO articles
+                (id,source,source_type,title,url,published,summary,body,created_at)
+                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (a["id"], a["source"], a["source_type"], a["title"], a["url"],
+                 a["published"], a["summary"], a["body"], a["created_at"]))
+            n += max(0, cur.rowcount)
+        except Exception:
+            pass
+    conn.commit()
+    conn.close()
+    return n
+
+
+def analyze_one(art):
+    cfg = get_cfg()
+    key = cfg.get("deepseek_api_key", "")
+    if not key:
+        return None
+    prompt = (
+        "你是 AI 行业资讯编辑。请判断下面这条资讯是否以 AI/大模型/机器人/芯片算力为核心主题，"
+        "并输出严格 JSON：{\"ai_related\": true/false, \"score\": 0-10, \"summary_zh\": \"不超过80字中文摘要\"}。"
+        "只输出 JSON，不要解释。\n"
+        f"来源：{art['source']}\n标题：{art['title']}\n内容：{(art.get('summary') or '')[:800]}"
+    )
+    body = json.dumps({
+        "model": cfg.get("deepseek_model") or DEFAULT_CFG["deepseek_model"],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 400,
+        "temperature": 0.1,
+    }).encode("utf-8")
+    base_url = cfg.get("deepseek_base_url") or DEFAULT_CFG["deepseek_base_url"]
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions",
+        data=body,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        d = json.loads(resp.read().decode("utf-8"))
+    content = (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    m = re.search(r"\{.*\}", content, re.S)
+    if not m:
+        return None
+    try:
+        r = json.loads(m.group(0))
+        return {"ai_related": bool(r.get("ai_related")), "score": float(r.get("score", 0)),
+                "summary_zh": str(r.get("summary_zh", ""))[:300]}
+    except Exception:
+        return None
+
+
+def analyze_pending(limit=40):
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    rows = conn.execute(
+        "SELECT id,source,title,summary,body FROM articles WHERE score=0 ORDER BY created_at DESC LIMIT ?",
+        (limit,)).fetchall()
+    conn.close()
+    if not rows:
+        return 0, 0
+    done = 0
+    selected = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(analyze_one, {
+            "id": r[0], "source": r[1], "title": r[2], "summary": r[3] or "", "body": r[4] or ""
+        }): r[0] for r in rows}
+        for fut in concurrent.futures.as_completed(futs):
+            aid = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as e:
+                log("AI 分析失败", str(e)[:120])
+                continue
+            if not res:
+                continue
+            conn = sqlite3.connect(DB_PATH, timeout=30)
+            is_sel = 1 if (res["ai_related"] and res["score"] >= 6) else 0
+            conn.execute("UPDATE articles SET score=?, ai_related=?, selected=?, summary=? WHERE id=?",
+                         (res["score"], 1 if res["ai_related"] else 0, is_sel,
+                          res["summary_zh"] or conn.execute("SELECT summary FROM articles WHERE id=?", (aid,)).fetchone()[0],
+                          aid))
+            conn.commit()
+            conn.close()
+            done += 1
+            selected += is_sel
+    return done, selected
+
+
+def run_cycle():
+    with LOCK:
+        if STATUS["state"] == "running":
+            log("上一轮仍在运行，跳过本次触发")
+            return
+        STATUS["state"] = "running"
+        STATUS["error"] = ""
+        STATUS["counters"] = {}
+    try:
+        log("开始采集", "公众号 → AI 资讯 RSS", "running")
+        init_db()
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        mps = [dict(zip(["id", "name", "tier"], r)) for r in
+               conn.execute("SELECT id,name,tier FROM mps WHERE enabled=1")]
+        conn.close()
+        log("采集公众号", f"共 {len(mps)} 个订阅号")
+        mp_items = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+            for res in ex.map(collect_mp, mps):
+                if res.get("ok"):
+                    mp_items.append(res["article"])
+                    log("公众号已抓取", f"{res['name']} · {res['article']['title'][:40]}")
+                else:
+                    log("公众号采集失败", f"{res['name']}: {res.get('err','')[:100]}")
+        n_mp = insert_articles(mp_items)
+
+        sources = load_json(SOURCES_PATH, [])
+        log("采集 AI 资讯 RSS", f"共 {len(sources)} 个信息源")
+        rss_items = []
+        done_cnt = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
+            for res in ex.map(fetch_one_rss, sources):
+                done_cnt += 1
+                if res:
+                    rss_items.extend(res)
+                if done_cnt % 25 == 0:
+                    log("RSS 采集进度", f"{done_cnt}/{len(sources)}，已获取 {len(rss_items)} 条")
+        n_rss = insert_articles(rss_items)
+        log("采集完成", f"公众号新增 {n_mp} 条，RSS 新增 {n_rss} 条",
+            counters={"mp_new": n_mp, "rss_new": n_rss, "rss_scanned": done_cnt})
+        analyzed, selected = analyze_pending(limit=40)
+        log("AI 分析完成", f"分析 {analyzed} 条，入选 {selected} 条",
+            state="done", counters={"analyzed": analyzed, "selected": selected})
+    except Exception as e:
+        STATUS["error"] = str(e)
+        log("运行出错", str(e), state="error")
+    finally:
+        with LOCK:
+            if STATUS["state"] == "running":
+                STATUS["state"] = "idle"
+
+
+def make_daily_report(date_str=None):
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    rows = conn.execute(
+        "SELECT source,title,url,summary,score FROM articles WHERE selected=1 ORDER BY score DESC, created_at DESC LIMIT 40"
+    ).fetchall()
+    conn.close()
+    lines = [f"# AI 资讯日报 · {date_str}", "",
+             f"生成时间：{now_cst().strftime('%Y-%m-%d %H:%M:%S')}（北京时间）",
+             f"精选条数：{len(rows)}", ""]
+    for i, (src, title, url, summary, score) in enumerate(rows, 1):
+        lines.append(f"## {i}. {html_mod.unescape(title)}")
+        lines.append(f"- 来源：{src} ｜ 评分：{score:.1f}")
+        if summary:
+            lines.append(f"- 摘要：{summary}")
+        lines.append(f"- 原文：{url}")
+        lines.append("")
+    path = os.path.join(REPORT_DIR, f"{date_str}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    return path, len(rows)
+
+
+def scheduler_loop():
+    last_report = ""
+    while True:
+        try:
+            now = now_cst()
+            if now.strftime("%H:%M") == "08:00" and last_report != now.strftime("%Y-%m-%d"):
+                last_report = now.strftime("%Y-%m-%d")
+                p, n = make_daily_report(last_report)
+                log("日报已生成", f"{os.path.basename(p)}，{n} 条")
+        except Exception as e:
+            log("日报生成失败", str(e)[:120])
+        time.sleep(30)
+
+
+def periodic_loop():
+    interval = max(5, int(get_cfg().get("poll_minutes", 30)))
+    while True:
+        time.sleep(interval * 60)
+        run_cycle()
+
+
