@@ -4,7 +4,9 @@
 
 由 desktop_app.py 调用；支持直接运行脚本时自适应路径，或用环境变量 AIHOT_DESK_HOME 指定数据目录。
 """
+import base64
 import concurrent.futures
+import email.utils
 import html as html_mod
 import json
 import os
@@ -145,6 +147,12 @@ def init_db():
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_created ON articles(created_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_selected ON articles(selected)")
+    try:
+        conn.execute("ALTER TABLE articles ADD COLUMN analyzed INTEGER DEFAULT 0")
+        conn.execute("UPDATE articles SET analyzed=1 WHERE score>0")
+        conn.commit()
+    except Exception:
+        pass
     conn.execute("""CREATE TABLE IF NOT EXISTS mps (
         id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2', enabled INTEGER DEFAULT 1
     )""")
@@ -225,15 +233,18 @@ def collect_mp(mp):
         try:
             cu = "https://weread.qq.com/web/mp/content?" + urllib.parse.urlencode({"reviewId": review_id})
             _, ch = http_get(cu, weread_headers(), timeout=20)
-            body = extract_js_content(ch.decode("utf-8", errors="ignore"))
+            raw_text = ch.decode("utf-8", errors="ignore")
+            if not raw_text.lstrip().startswith("{"):
+                body = extract_js_content(raw_text)
         except Exception as e:
             body = ""
-            log("正文抓取失败（保留标题与链接）", f"{name}: {e}")
-        pub = now_cst().isoformat(timespec="seconds")
+            log("正文未取到，已保留标题与原文链接", f"{name}（如频繁出现请扫码刷新 Cookie）：{str(e)[:50]}")
+        pub = now_cst().strftime("%Y-%m-%d %H:%M")
+        brief = body[:180] if body else ("最新发布：" + title)
         return {"ok": True, "name": name, "article": {
             "id": art_id, "source": name, "source_type": "mp", "title": title,
-            "url": link, "published": pub, "summary": body[:220], "body": body[:20000],
-            "created_at": pub, "tier": mp.get("tier", "T2"),
+            "url": link, "published": pub, "summary": brief, "body": body[:20000],
+            "created_at": now_cst().isoformat(timespec="seconds"), "tier": mp.get("tier", "T2"),
         }}
     except Exception as e:
         return {"ok": False, "name": name, "err": str(e)}
@@ -283,6 +294,37 @@ def add_mp_records(records):
     return n
 
 
+def parse_pub_dt(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return now_cst()
+    try:
+        dt = email.utils.parsedate_to_datetime(s)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(CST)
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+        return dt.astimezone(CST)
+    except Exception:
+        return now_cst()
+
+
+def fmt_pub_display(s):
+    """把历史库里残留的 RFC 日期或 ISO T 格式统一显示为 YYYY-MM-DD HH:MM。"""
+    s = str(s or "").strip()
+    if not s:
+        return ""
+    if len(s) >= 16 and s[4] == "-" and s[7] == "-" and s[10] in ("T", " "):
+        return s[:16].replace("T", " ")
+    return parse_pub_dt(s).strftime("%Y-%m-%d %H:%M")
+
+
 def parse_feed(xml_bytes, source_name, max_items=5):
     text = xml_bytes.decode("utf-8", errors="ignore")
     text = re.sub(r"<\?xml[^>]*\?>", "", text, count=1)
@@ -330,12 +372,13 @@ def parse_feed(xml_bytes, source_name, max_items=5):
                 if child.tag.split("}")[-1].lower() == "link" and child.attrib.get("href", "").startswith("http"):
                     link = child.attrib["href"]
                     break
-        desc = strip_tags(pick("description", "summary", "content"))[:600]
-        pub = pick("pubDate", "published", "updated") or now_cst().isoformat(timespec="seconds")
+        desc = strip_tags(pick("description", "summary", "content"))[:800]
+        dt = parse_pub_dt(pick("pubDate", "published", "updated"))
+        pub = dt.strftime("%Y-%m-%d %H:%M")
         if title and link.startswith("http"):
             out.append({"id": "rss:" + link, "source": source_name, "source_type": "rss",
                         "title": title, "url": link, "published": pub,
-                        "summary": desc, "body": desc, "created_at": pub, "tier": "T2"})
+                        "summary": desc, "body": desc, "created_at": dt.isoformat(timespec="seconds"), "tier": "T2"})
     return out
 
 
@@ -373,15 +416,16 @@ def analyze_one(art):
     if not key:
         return None
     prompt = (
-        "你是 AI 行业资讯编辑。请判断下面这条资讯是否以 AI/大模型/机器人/芯片算力为核心主题，"
-        "并输出严格 JSON：{\"ai_related\": true/false, \"score\": 0-10, \"summary_zh\": \"不超过80字中文摘要\"}。"
-        "只输出 JSON，不要解释。\n"
-        f"来源：{art['source']}\n标题：{art['title']}\n内容：{(art.get('summary') or '')[:800]}"
+        "你是资深 AI 行业资讯编辑。请判断下面这条资讯是否以 AI/大模型/机器人/芯片算力/智能科技为核心主题，"
+        "并输出严格 JSON：{\"ai_related\": true/false, \"score\": 0-10, "
+        "\"summary_zh\": \"120-180字详细中文摘要：第一句概括核心事件与主体，随后写清关键数据、技术亮点或产品能力，最后点明对行业或用户的实际影响，不要空话套话\"}。"
+        "只输出 JSON，不要 Markdown 代码块，不要解释。\n"
+        f"来源：{art['source']}\n标题：{art['title']}\n内容：{(art.get('summary') or art.get('body') or '')[:1200]}"
     )
     body = json.dumps({
         "model": cfg.get("deepseek_model") or DEFAULT_CFG["deepseek_model"],
         "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 400,
+        "max_tokens": 700,
         "temperature": 0.1,
     }).encode("utf-8")
     base_url = cfg.get("deepseek_base_url") or DEFAULT_CFG["deepseek_base_url"]
@@ -405,12 +449,16 @@ def analyze_one(art):
 
 
 def analyze_pending(limit=40):
+    init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     rows = conn.execute(
-        "SELECT id,source,title,summary,body FROM articles WHERE score=0 ORDER BY created_at DESC LIMIT ?",
+        "SELECT id,source,title,summary,body FROM articles WHERE analyzed=0 ORDER BY created_at DESC LIMIT ?",
         (limit,)).fetchall()
     conn.close()
     if not rows:
+        return 0, 0
+    if not get_cfg().get("deepseek_api_key"):
+        log("未配置 API Key，跳过 AI 打分（已正常入库文章，可在「API Key 设置」填写）")
         return 0, 0
     done = 0
     selected = 0
@@ -429,7 +477,7 @@ def analyze_pending(limit=40):
                 continue
             conn = sqlite3.connect(DB_PATH, timeout=30)
             is_sel = 1 if (res["ai_related"] and res["score"] >= 6) else 0
-            conn.execute("UPDATE articles SET score=?, ai_related=?, selected=?, summary=? WHERE id=?",
+            conn.execute("UPDATE articles SET score=?, ai_related=?, selected=?, analyzed=1, summary=? WHERE id=?",
                          (res["score"], 1 if res["ai_related"] else 0, is_sel,
                           res["summary_zh"] or conn.execute("SELECT summary FROM articles WHERE id=?", (aid,)).fetchone()[0],
                           aid))
@@ -492,27 +540,145 @@ def run_cycle():
                 STATUS["state"] = "idle"
 
 
+def _short_brief(text, limit=90):
+    t = re.sub(r"\s+", " ", text or "").strip()
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    for sep in ("。", "；", "，", " "):
+        pos = cut.rfind(sep, 30)
+        if pos > 30:
+            return cut[:pos] + ("。" if sep == "。" else "")
+    return cut + "…"
+
+
 def make_daily_report(date_str=None):
+    """生成精简美观的 Markdown 日报：Top 10 必读 + 更多精选，全部使用可点击链接，不裸贴网址。"""
     date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     rows = conn.execute(
-        "SELECT source,title,url,summary,score FROM articles WHERE selected=1 ORDER BY score DESC, created_at DESC LIMIT 40"
-    ).fetchall()
+        "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
+        "AND substr(created_at,1,10)=? ORDER BY score DESC, created_at DESC LIMIT 25",
+        (date_str,)).fetchall()
+    scope = "今日入库"
+    if len(rows) < 3:
+        rows = conn.execute(
+            "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
+            "ORDER BY created_at DESC, score DESC LIMIT 25"
+        ).fetchall()
+        scope = "最新精选"
     conn.close()
-    lines = [f"# AI 资讯日报 · {date_str}", "",
-             f"生成时间：{now_cst().strftime('%Y-%m-%d %H:%M:%S')}（北京时间）",
-             f"精选条数：{len(rows)}", ""]
-    for i, (src, title, url, summary, score) in enumerate(rows, 1):
-        lines.append(f"## {i}. {html_mod.unescape(title)}")
-        lines.append(f"- 来源：{src} ｜ 评分：{score:.1f}")
-        if summary:
-            lines.append(f"- 摘要：{summary}")
-        lines.append(f"- 原文：{url}")
+    mp_n = sum(1 for r in rows if r[5] == "mp")
+    rss_n = len(rows) - mp_n
+    lines = [
+        f"# AI 热点日报 · {date_str}",
+        "",
+        f"> {scope} {len(rows)} 条（公众号 {mp_n} · 资讯 {rss_n}） ｜ 生成于 {now_cst().strftime('%H:%M')}",
+        "",
+    ]
+    top = rows[:10]
+    rest = rows[10:25]
+    if top:
+        lines += ["## 今日必读 TOP 10", ""]
+        for i, (src, title, url, summary, score, _st) in enumerate(top, 1):
+            t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+            lines.append(f"{i}. [{t}]({url})　`{score:.1f}分` · {src}")
+            brief = _short_brief(summary, 95)
+            if brief:
+                lines.append(f"   {brief}")
+            lines.append("")
+    if rest:
+        lines += ["## 更多精选速览", ""]
+        for src, title, url, summary, score, _st in rest:
+            t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+            lines.append(f"- [{t}]({url})　`{score:.1f}` · {src}")
         lines.append("")
     path = os.path.join(REPORT_DIR, f"{date_str}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return path, len(rows)
+
+
+def _decode_biz(biz_str):
+    s = (biz_str or "").strip().replace("-", "+").replace("_", "/")
+    if not s:
+        return ""
+    s += "=" * (-len(s) % 4)
+    try:
+        dec = base64.b64decode(s).decode("utf-8", "ignore").strip()
+        return dec if dec.isdigit() else ""
+    except Exception:
+        return ""
+
+
+def extract_mp_from_url(raw_input):
+    """从一篇微信公众号文章链接解析 {id: MP_WXS_..., name}。免 Cookie、免书架关注。"""
+    text = (raw_input or "").strip()
+    urls = re.findall(r"https?://mp\.weixin\.qq\.com/[^\s\"'<>，。；）)]+", text)
+    url = urls[0] if urls else text
+    if not url.startswith("http"):
+        raise ValueError("请输入以 http 开头的微信公众号文章链接")
+
+    biz_num = ""
+    name = ""
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    if qs.get("__biz"):
+        biz_num = _decode_biz(qs["__biz"][0])
+
+    html = ""
+    try:
+        _, raw = http_get(url, headers={"User-Agent": UA}, timeout=18)
+        html = raw.decode("utf-8", errors="ignore")
+    except Exception as e:
+        if not biz_num:
+            raise ValueError(f"文章链接访问失败：{str(e)[:80]}")
+
+    if html and not biz_num:
+        m = re.search(r'var\s+biz\s*=\s*["\']([^"\']+)["\']', html) or re.search(r'__biz=([^&"\'<>\s]+)', html)
+        if m:
+            biz_num = _decode_biz(m.group(1))
+
+    if html:
+        nm = re.search(r'id=["\']js_name["\'][^>]*>(.*?)</(?:span|div|h[1-6]|p)>', html, re.S)
+        if nm:
+            name = strip_tags(nm.group(1))
+        if not name:
+            nm2 = re.search(r'var\s+nickname\s*=\s*["\']([^"\']+)["\']', html)
+            if nm2:
+                name = html_mod.unescape(nm2.group(1)).strip()
+
+    if not biz_num:
+        raise ValueError("未能从链接中解析出公众号 __biz 标识，请确认是文章详情页链接")
+
+    mp_id = "MP_WXS_" + biz_num
+    if not name:
+        # 兜底用 cover 接口拿公众号名（需要本地有 Cookie）
+        try:
+            _, raw = http_get("https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id}),
+                              weread_headers(), timeout=12)
+            name = (json.loads(raw.decode("utf-8", "ignore")) or {}).get("name") or ""
+        except Exception:
+            pass
+    return {"id": mp_id, "name": name or ("公众号_" + biz_num), "tier": guess_tier(name)}
+
+
+def add_mps_from_text_urls(text):
+    """批量解析文本中的所有公众号文章链接并入库。返回 [(ok, label, msg)]。"""
+    urls = re.findall(r"https?://mp\.weixin\.qq\.com/[^\s\"'<>，。；）)]+", text or "")
+    if not urls:
+        # 允许整行只有一个 URL 但不规范时按行尝试
+        urls = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    results = []
+    for u in urls:
+        try:
+            rec = extract_mp_from_url(u)
+            n = add_mp_records([rec])
+            results.append((True, rec["name"], "已添加" if n > 0 else "已在列表中"))
+        except Exception as e:
+            short_u = u if len(u) <= 50 else u[:47] + "..."
+            results.append((False, short_u, str(e)[:100]))
+    return results
 
 
 def scheduler_loop():
