@@ -19,7 +19,7 @@
 
 ## 快速上手（方式一：直接下载 exe，推荐普通用户）
 
-1. 前往 [Releases 页面](https://github.com/liyaoxin0324/ai-hot-desk/releases/latest) 下载 `AI热点助手.exe`。
+1. 前往 [Releases 页面](https://github.com/liyaoxin0324/ai-hot-desk/releases/latest) 下载 `AIHotDesk-v1.0.0-win64.exe`（GitHub 附件仅支持英文文件名，下载后也可自行改名为 `AI热点助手.exe`）。
 2. 放到任意目录（建议单独建个文件夹，如 `D:\AIHotDesk\`），双击运行。
 3. 首次启动会提示配置，点击顶部 **「API Key 设置」**：
    - 填入你的 DeepSeek API Key（申请地址：<https://platform.deepseek.com>）；
