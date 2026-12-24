@@ -57,8 +57,14 @@ DEFAULT_CFG = {
     "deepseek_model": "deepseek-chat",
     "weread_cookie": "",
     "mps": [],
-    "poll_minutes": 30,
+    "schedule_mode": "daily",      # daily=每天定时一次；interval=按间隔循环
+    "daily_time": "08:00",         # 每日推送时间（24小时制 HH:MM）
+    "poll_minutes": 60,            # 仅 interval 模式使用
     "report_hour": 8,
+    "daily_catchup": True,         # 早上开机错过当天推送时间时，上午 11 点前补推一次
+    "push_local": True,            # 桌面弹通知卡片 + 自动打开日报
+    "push_wechat_channel": "",     # "" / "serverchan" / "pushplus" / "wecom"
+    "push_wechat_key": "",         # SendKey / PushPlus Token / 企业微信机器人 Webhook
 }
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -150,6 +156,12 @@ def init_db():
     try:
         conn.execute("ALTER TABLE articles ADD COLUMN analyzed INTEGER DEFAULT 0")
         conn.execute("UPDATE articles SET analyzed=1 WHERE score>0")
+        conn.commit()
+    except Exception:
+        pass
+    try:
+        conn.execute("ALTER TABLE articles ADD COLUMN collected_at TEXT")
+        conn.execute("UPDATE articles SET collected_at=created_at WHERE collected_at IS NULL OR collected_at=''")
         conn.commit()
     except Exception:
         pass
@@ -395,13 +407,14 @@ def insert_articles(items):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=30)
     n = 0
+    now_iso = now_cst().isoformat(timespec="seconds")
     for a in items:
         try:
             cur = conn.execute("""INSERT OR IGNORE INTO articles
-                (id,source,source_type,title,url,published,summary,body,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?)""",
+                (id,source,source_type,title,url,published,summary,body,created_at,collected_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""",
                 (a["id"], a["source"], a["source_type"], a["title"], a["url"],
-                 a["published"], a["summary"], a["body"], a["created_at"]))
+                 a["published"], a["summary"], a["body"], a["created_at"], now_iso))
             n += max(0, cur.rowcount)
         except Exception:
             pass
@@ -488,11 +501,11 @@ def analyze_pending(limit=40):
     return done, selected
 
 
-def run_cycle():
+def run_cycle(analyze_limit=None):
     with LOCK:
         if STATUS["state"] == "running":
             log("上一轮仍在运行，跳过本次触发")
-            return
+            return False
         STATUS["state"] = "running"
         STATUS["error"] = ""
         STATUS["counters"] = {}
@@ -528,12 +541,16 @@ def run_cycle():
         n_rss = insert_articles(rss_items)
         log("采集完成", f"公众号新增 {n_mp} 条，RSS 新增 {n_rss} 条",
             counters={"mp_new": n_mp, "rss_new": n_rss, "rss_scanned": done_cnt})
-        analyzed, selected = analyze_pending(limit=40)
+        if analyze_limit is None:
+            analyze_limit = 120 if get_cfg().get("schedule_mode", "daily") == "daily" else 40
+        analyzed, selected = analyze_pending(limit=analyze_limit)
         log("AI 分析完成", f"分析 {analyzed} 条，入选 {selected} 条",
             state="done", counters={"analyzed": analyzed, "selected": selected})
+        return True
     except Exception as e:
         STATUS["error"] = str(e)
         log("运行出错", str(e), state="error")
+        return False
     finally:
         with LOCK:
             if STATUS["state"] == "running":
@@ -557,11 +574,20 @@ def make_daily_report(date_str=None):
     date_str = date_str or now_cst().strftime("%Y-%m-%d")
     init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    rows = conn.execute(
-        "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
-        "AND substr(created_at,1,10)=? ORDER BY score DESC, created_at DESC LIMIT 25",
-        (date_str,)).fetchall()
-    scope = "今日入库"
+    is_today = (date_str == now_cst().strftime("%Y-%m-%d"))
+    if is_today:
+        since = (now_cst() - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+        rows = conn.execute(
+            "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
+            "AND COALESCE(collected_at, created_at)>=? ORDER BY score DESC, created_at DESC LIMIT 25",
+            (since,)).fetchall()
+        scope = "近 24 小时入库精选"
+    else:
+        rows = conn.execute(
+            "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
+            "AND substr(COALESCE(collected_at, created_at),1,10)=? ORDER BY score DESC, created_at DESC LIMIT 25",
+            (date_str,)).fetchall()
+        scope = "当日入库"
     if len(rows) < 3:
         rows = conn.execute(
             "SELECT source,title,url,summary,score,source_type FROM articles WHERE selected=1 "
@@ -598,6 +624,70 @@ def make_daily_report(date_str=None):
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     return path, len(rows)
+
+
+def push_daily_report_remote(date_str=None, count=0):
+    """将当日日报推送到手机微信（Server酱 Turbo / PushPlus / 企业微信机器人）。
+
+    返回 (ok: bool, message: str)。未配置渠道时返回 (True, "未开启远程推送")。
+    """
+    cfg = get_cfg()
+    channel = (cfg.get("push_wechat_channel") or "").strip()
+    key = (cfg.get("push_wechat_key") or "").strip()
+    if not channel or not key:
+        return True, "未开启手机远程推送（仅桌面提醒）"
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    title = f"AI 热点日报 {date_str}（{count} 条精选）"
+    md_path = os.path.join(REPORT_DIR, f"{date_str}.md")
+    if os.path.exists(md_path):
+        md_text = open(md_path, encoding="utf-8").read()
+    else:
+        md_text = "今日暂无精选内容。"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        if channel == "serverchan":
+            if len(md_text) > 28000:
+                md_text = md_text[:28000] + "\n\n（内容过长已截断，完整版请查看电脑端日报）"
+            data = urllib.parse.urlencode({"title": title[:32], "desp": md_text}).encode("utf-8")
+            url = f"https://sctapi.ftqq.com/{key}.send"
+            req = urllib.request.Request(url, data=data, headers={"User-Agent": UA})
+            with opener.open(req, timeout=20) as r:
+                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            code = (j.get("data") or {}).get("errno", j.get("errno", j.get("code", -1)))
+            if code in (0, "0") or j.get("code") == 0:
+                return True, "Server酱推送成功，请查看微信「服务通知」"
+            return False, f"Server酱返回异常：{str(j)[:120]}"
+        elif channel == "pushplus":
+            payload = {"token": key, "title": title, "content": md_text, "template": "markdown"}
+            req = urllib.request.Request(
+                "https://www.pushplus.plus/send",
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"User-Agent": UA, "Content-Type": "application/json"})
+            with opener.open(req, timeout=20) as r:
+                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            if j.get("code") == 200:
+                return True, "PushPlus 推送成功，请查看微信公众号消息"
+            return False, f"PushPlus 返回异常：{str(j)[:120]}"
+        elif channel == "wecom":
+            content = f"**{title}**\n" + md_text
+            # 企业微信 markdown 消息上限约 4096 字节
+            while len(content.encode("utf-8")) > 3900 and content:
+                content = content[:int(len(content) * 0.85)]
+            if len(md_text) * 2 + len(title) > 3900:
+                content += "\n（仅展示前部分条目，完整版请查看电脑端日报）"
+            payload = {"msgtype": "markdown", "markdown": {"content": content}}
+            url = key if key.startswith("http") else f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
+            req = urllib.request.Request(
+                url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                headers={"User-Agent": UA, "Content-Type": "application/json"})
+            with opener.open(req, timeout=20) as r:
+                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+            if j.get("errcode") == 0:
+                return True, "企业微信群机器人推送成功"
+            return False, f"企业微信返回异常：{str(j)[:120]}"
+        return False, f"未知的推送渠道：{channel}"
+    except Exception as e:
+        return False, f"远程推送失败：{str(e)[:150]}"
 
 
 def _decode_biz(biz_str):
@@ -681,12 +771,38 @@ def add_mps_from_text_urls(text):
     return results
 
 
+def push_state_path():
+    return os.path.join(DATA_DIR, "push_state.json")
+
+
+def load_push_state():
+    return load_json(push_state_path(), {}) or {}
+
+
+def mark_daily_pushed(date_str):
+    save_json(push_state_path(), {"last_daily_push": date_str,
+                                  "updated_at": now_cst().isoformat(timespec="seconds")})
+
+
+def next_daily_ts(now=None, daily_time="08:00"):
+    now = now or now_cst()
+    try:
+        hh, mm = [int(x) for x in str(daily_time).split(":")[:2]]
+        hh = min(23, max(0, hh)); mm = min(59, max(0, mm))
+    except Exception:
+        hh, mm = 8, 0
+    target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if now >= target:
+        target = target + timedelta(days=1)
+    return target.timestamp()
+
+
 def scheduler_loop():
     last_report = ""
     while True:
         try:
             now = now_cst()
-            if now.strftime("%H:%M") == "08:00" and last_report != now.strftime("%Y-%m-%d"):
+            if now.strftime("%H:%M") == get_cfg().get("daily_time", "08:00") and last_report != now.strftime("%Y-%m-%d"):
                 last_report = now.strftime("%Y-%m-%d")
                 p, n = make_daily_report(last_report)
                 log("日报已生成", f"{os.path.basename(p)}，{n} 条")
@@ -696,7 +812,7 @@ def scheduler_loop():
 
 
 def periodic_loop():
-    interval = max(5, int(get_cfg().get("poll_minutes", 30)))
+    interval = max(5, int(get_cfg().get("poll_minutes", 60)))
     while True:
         time.sleep(interval * 60)
         run_cycle()

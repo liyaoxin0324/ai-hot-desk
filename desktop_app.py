@@ -4,6 +4,7 @@
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import tkinter as tk
@@ -13,7 +14,7 @@ import desk_core as core
 import qrcodegen
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 BG = "#F2F5F9"
 CARD = "#FFFFFF"
@@ -87,6 +88,7 @@ class App:
         self._last_log_text = ""
         self._build_ui()
         core.init_db()
+        self._push_job_running = False
         threading.Thread(target=self._scheduler, daemon=True).start()
         self.root.after(300, self.refresh_ui)
         if not core.get_cfg().get("deepseek_api_key"):
@@ -127,10 +129,12 @@ class App:
         mfile.add_command(label="立即采集并分析", command=self.trigger_run)
         mfile.add_command(label="生成今日日报", command=self.trigger_report)
         mfile.add_command(label="查看今日日报", command=lambda: self.view_report())
+        mfile.add_command(label="立即推送一次日报（含定时采集，测试用）", command=self.trigger_full_push_test)
         mfile.add_separator()
         mfile.add_command(label="退出软件", command=self.quit_app)
         menubar.add_cascade(label="文件", menu=mfile)
         mset = tk.Menu(menubar, tearoff=0)
+        mset.add_command(label="定时与推送设置", command=self.schedule_dialog)
         mset.add_command(label="API Key 设置", command=self.api_dialog)
         mset.add_command(label="更新微信读书 Cookie", command=self.cookie_dialog)
         mset.add_command(label="微信扫码登录微信读书", command=self.qr_login_window)
@@ -170,7 +174,7 @@ class App:
             ("运行状态", self.v_state, self.v_step),
             ("热点精选 / 文章总数", self.v_cnt, "实时更新"),
             ("公众号 / RSS 信息源", self.v_src, "实时更新"),
-            ("下次自动采集", self.v_next, "定时自动执行"),
+            ("下次自动采集 / 推送", self.v_next, "定时自动执行"),
         ]
         for i, (label, var, sub) in enumerate(specs):
             f = tk.Frame(cards_row, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -196,6 +200,7 @@ class App:
         ttk.Separator(bar1, orient="vertical").pack(side="left", fill="y", padx=8, pady=3)
         ttk.Button(bar1, text="生成今日日报", command=self.trigger_report).pack(side="left", padx=4)
         ttk.Button(bar1, text="查看今日日报", command=lambda: self.view_report()).pack(side="left", padx=4)
+        ttk.Button(bar1, text="定时与推送设置", style="Accent.TButton", command=self.schedule_dialog).pack(side="left", padx=(10, 4))
         ttk.Button(bar1, text="打开数据目录", command=lambda: os.startfile(core.BASE)).pack(side="right")
 
         bar2 = tk.Frame(bar_box, bg=CARD)
@@ -295,31 +300,138 @@ class App:
         self.detail.configure(state="disabled")
 
     # ---------------- 后台调度 ----------------
+    def _compute_next_run_ts(self):
+        cfg = core.get_cfg()
+        now = core.now_cst()
+        dt_str = str(cfg.get("daily_time", "08:00"))
+        try:
+            hh, mm = [int(x) for x in dt_str.split(":")[:2]]
+            hh, mm = min(23, max(0, hh)), min(59, max(0, mm))
+        except Exception:
+            hh, mm = 8, 0
+        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        last_push = core.load_push_state().get("last_daily_push", "")
+        today = now.strftime("%Y-%m-%d")
+        if now < target:
+            return target.timestamp()
+        # 已过今日目标时间：上午 11 点前未推送过则立即补推，否则排到明天
+        if cfg.get("daily_catchup", True) and last_push != today and now.hour < 11:
+            return target.timestamp()
+        return core.next_daily_ts(now, f"{hh:02d}:{mm:02d}")
+
     def _initial_cycle(self):
-        if core.STATUS["state"] != "running":
-            core.run_cycle()
+        cfg = core.get_cfg()
+        if cfg.get("schedule_mode", "daily") == "daily":
+            dt = cfg.get("daily_time", "08:00")
+            core.log("定时推送模式已启用", f"每天 {dt} 集中采集并推送日报，其余时间不自动搜索")
+            self.next_run_ts = self._compute_next_run_ts()
+        else:
+            if core.STATUS["state"] != "running":
+                core.run_cycle()
+            self.next_run_ts = time.time() + max(5, int(cfg.get("poll_minutes", 60))) * 60
 
     def _scheduler(self):
-        last_report_day = ""
-        self.next_run_ts = time.time() + 180
+        cfg0 = core.get_cfg()
+        if cfg0.get("schedule_mode", "daily") == "daily":
+            self.next_run_ts = self._compute_next_run_ts()
+        else:
+            self.next_run_ts = time.time() + max(5, int(cfg0.get("poll_minutes", 60))) * 60
         while True:
             try:
-                now = core.now_cst()
-                if now.hour == int(core.get_cfg().get("report_hour", 8)) and now.minute == 0:
-                    if last_report_day != now.strftime("%Y-%m-%d"):
-                        last_report_day = now.strftime("%Y-%m-%d")
-                        try:
-                            p, n = core.make_daily_report(last_report_day)
-                            core.log("日报已生成", f"{os.path.basename(p)}，{n} 条")
-                        except Exception as e:
-                            core.log("日报生成失败", str(e)[:150])
-                if self.next_run_ts and time.time() >= self.next_run_ts:
-                    core.run_cycle()
-                    interval = max(5, int(core.get_cfg().get("poll_minutes", 30))) * 60
-                    self.next_run_ts = time.time() + interval
+                cfg = core.get_cfg()
+                if cfg.get("schedule_mode", "daily") == "daily":
+                    if self.next_run_ts and time.time() >= self.next_run_ts and not self._push_job_running:
+                        now = core.now_cst()
+                        today = now.strftime("%Y-%m-%d")
+                        dt_str = str(cfg.get("daily_time", "08:00"))
+                        parts = dt_str.split(":")
+                        target_hm = f"{int(parts[0]):02d}:{int(parts[1]):02d}" if len(parts) >= 2 else "08:00"
+                        last_push = core.load_push_state().get("last_daily_push", "")
+                        if now.strftime("%H:%M") >= target_hm and last_push != today:
+                            core.mark_daily_pushed(today)
+                            self._push_job_running = True
+                            self._daily_push_job(today, collect=True)
+                        self.next_run_ts = core.next_daily_ts(now, target_hm)
+                else:
+                    if self.next_run_ts and time.time() >= self.next_run_ts:
+                        if core.STATUS["state"] != "running":
+                            core.run_cycle()
+                        self.next_run_ts = time.time() + max(5, int(cfg.get("poll_minutes", 60))) * 60
             except Exception as e:
                 core.log("调度异常", str(e)[:150])
-            time.sleep(10)
+            time.sleep(5)
+
+    def _daily_push_job(self, date_str, collect=True):
+        """在后台线程执行：采集 → 生成日报 → 远程推送 → 回到 UI 线程弹桌面提醒。"""
+        try:
+            self._push_job_running = True
+            if collect:
+                core.log("每日定时任务启动", f"开始 {date_str} 定时采集与推送（采集完成后立即出日报）")
+                core.run_cycle(analyze_limit=120)
+            p, n = core.make_daily_report(date_str)
+            core.log("日报已生成", f"{os.path.basename(p)}，{n} 条")
+            ok, msg = core.push_daily_report_remote(date_str, n)
+            core.log("推送结果", msg, state="done" if ok else "error")
+            self.root.after(0, lambda: self._on_push_done(date_str, n, ok, msg))
+        except Exception as e:
+            core.log("每日推送异常", str(e)[:150], state="error")
+            self.root.after(0, lambda: core.log("每日推送失败", str(e)[:150]))
+        finally:
+            self._push_job_running = False
+            if core.get_cfg().get("schedule_mode", "daily") == "daily":
+                self.next_run_ts = self._compute_next_run_ts()
+
+    def _show_toast_card(self, title, subtitle, extra=""):
+        """右下角桌面通知卡片（不依赖系统通知权限，不会被静默吞掉）。"""
+        try:
+            toast = tk.Toplevel(self.root)
+            toast.overrideredirect(True)
+            toast.attributes("-topmost", True)
+            toast.configure(bg="#0F172A")
+            W, H = 370, 128
+            sw = self.root.winfo_screenwidth()
+            sh = self.root.winfo_screenheight()
+            toast.geometry(f"{W}x{H}+{sw - W - 22}+{sh - H - 56}")
+
+            inner = tk.Frame(toast, bg="#0F172A")
+            inner.pack(fill="both", expand=True, padx=14, pady=10)
+            tk.Label(inner, text=title, bg="#0F172A", fg="#93C5FD",
+                     font=("Microsoft YaHei UI", 11, "bold"), anchor="w").pack(fill="x")
+            tk.Label(inner, text=subtitle, bg="#0F172A", fg="white",
+                     font=("Microsoft YaHei UI", 10), anchor="w").pack(fill="x", pady=(4, 2))
+            if extra:
+                tk.Label(inner, text=extra, bg="#0F172A", fg="#CBD5E1",
+                         font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x")
+            row = tk.Frame(inner, bg="#0F172A")
+            row.pack(side="bottom", fill="x", pady=(8, 0))
+            ttk.Button(row, text="查看日报", style="Accent.TButton",
+                       command=lambda: (toast.destroy(), self.view_report())).pack(side="left")
+            ttk.Button(row, text="稍后", command=toast.destroy).pack(side="right")
+            toast.after(45000, lambda: toast.winfo_exists() and toast.destroy())
+            toast.bind("<Button-1>", lambda e: (toast.destroy(), self.view_report()))
+        except Exception:
+            pass
+
+    def _on_push_done(self, date_str, n, ok, msg):
+        self.refresh_ui()
+        if core.get_cfg().get("push_local", True):
+            try:
+                import winsound
+                winsound.MessageBeep(0x40)
+            except Exception:
+                pass
+            try:
+                if self.root.state() == "iconic":
+                    self.root.deiconify()
+                self.root.lift()
+            except Exception:
+                pass
+            remote_enabled = bool(core.get_cfg().get("push_wechat_channel") and core.get_cfg().get("push_wechat_key"))
+            extra = f"手机推送：{msg}" if remote_enabled else "已保存到本地日报目录，点击可查看原文链接"
+            self._show_toast_card("☀ 今日 AI 热点日报已送达", f"{date_str} · 精选 {n} 条", extra)
+            self.view_report(date_str)
+        if not ok and core.get_cfg().get("push_wechat_channel"):
+            messagebox.showwarning("手机远程推送未成功", f"{msg}\n\n桌面日报已正常生成，可检查推送 Key 是否正确。")
 
     # ---------------- 数据与刷新 ----------------
     def query_articles(self):
@@ -359,15 +471,19 @@ class App:
                     self.pbar.start(60)
                     self._pbar_running = True
                 self.lbl_running_hint.configure(text=st.get("step", "正在采集…"), fg=ACCENT)
-                self.next_run_ts = time.time() + max(5, int(core.get_cfg().get("poll_minutes", 30))) * 60
             else:
                 if self._pbar_running:
                     self.pbar.stop()
                     self._pbar_running = False
-                self.lbl_running_hint.configure(text=f"状态：{st_cn}", fg=MUTED)
+                mode_cn = f"每天 {core.get_cfg().get('daily_time', '08:00')} 推送" if core.get_cfg().get("schedule_mode", "daily") == "daily" else "间隔循环模式"
+                self.lbl_running_hint.configure(text=f"状态：{st_cn} ｜ {mode_cn}", fg=MUTED)
             if self.next_run_ts:
                 rem = max(0, int(self.next_run_ts - time.time()))
-                self.v_next.set(f"{rem // 60} 分 {rem % 60} 秒后")
+                if core.get_cfg().get("schedule_mode", "daily") == "daily":
+                    hrs, mins = rem // 3600, (rem % 3600) // 60
+                    self.v_next.set(f"{hrs} 小时 {mins} 分后")
+                else:
+                    self.v_next.set(f"{rem // 60} 分 {rem % 60} 秒后")
 
             if os.path.exists(core.LOG_PATH):
                 with open(core.LOG_PATH, encoding="utf-8", errors="ignore") as f:
@@ -502,11 +618,28 @@ class App:
         def job():
             p, n = core.make_daily_report()
             core.log("日报已生成", f"{os.path.basename(p)}，{n} 条")
+            self.root.after(0, lambda: self.view_report())
         self.run_bg(job, "正在生成今日日报…")
+
+    def trigger_full_push_test(self):
+        if self._push_job_running or core.STATUS["state"] == "running":
+            messagebox.showinfo("提示", "已有采集或推送任务正在运行，请稍后再试。")
+            return
+        if not messagebox.askyesno("立即执行一次完整推送", "将立即执行一次完整流程（采集最新资讯 + AI 分析 + 生成日报 + 推送），约需 2~3 分钟。\n现在开始吗？"):
+            return
+        today = core.now_cst().strftime("%Y-%m-%d")
+        self.run_bg(lambda: self._daily_push_job(today, collect=True), "手动触发一次完整日报推送测试")
 
     # ---------------- 日报富文本阅读器 ----------------
     def view_report(self, date_str=None):
         date_str = date_str or core.now_cst().strftime("%Y-%m-%d")
+        old_win = getattr(self, "_report_win", None)
+        if old_win is not None:
+            try:
+                if old_win.winfo_exists():
+                    old_win.destroy()
+            except Exception:
+                pass
         p = os.path.join(core.REPORT_DIR, f"{date_str}.md")
         if not os.path.exists(p):
             try:
@@ -516,7 +649,10 @@ class App:
                 return
 
         win = tk.Toplevel(self.root)
-        win.title("AI 热点日报")
+        self._report_win = win
+        win.title(f"AI 热点日报 · {date_str}")
+        win.attributes("-topmost", True)
+        win.after(1500, lambda: win.winfo_exists() and win.attributes("-topmost", False))
         win.geometry("900x780")
         win.configure(bg=CARD)
 
@@ -1172,6 +1308,160 @@ class App:
 
         ttk.Button(win, text="保存设置", style="Accent.TButton", command=save).pack(pady=14)
 
+    def _get_autostart(self):
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as k:
+                val, _ = winreg.QueryValueEx(k, "AIHotDesk")
+                return bool(val)
+        except Exception:
+            return False
+
+    def _set_autostart(self, enabled):
+        import winreg
+        target_exe = sys.executable if getattr(sys, "frozen", False) else os.path.join(core.BASE, "AI热点助手.exe")
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
+            if enabled:
+                winreg.SetValueEx(k, "AIHotDesk", 0, winreg.REG_SZ, f'"{target_exe}"')
+            else:
+                try:
+                    winreg.DeleteValue(k, "AIHotDesk")
+                except FileNotFoundError:
+                    pass
+        return target_exe
+
+    def schedule_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("定时与推送设置")
+        win.geometry("700x640")
+        win.minsize(660, 600)
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        try:
+            win.iconbitmap(core.resource_path("app.ico"))
+        except Exception:
+            pass
+        cfg = core.get_cfg()
+
+        tk.Label(win, text="定时采集与推送设置", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=20, pady=(14, 4))
+
+        v_mode = tk.StringVar(value=cfg.get("schedule_mode", "daily"))
+        tk.Radiobutton(win, text="每天定时推送一次（推荐：平时不自动搜索）", variable=v_mode, value="daily",
+                       bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(6, 0))
+        r_t = tk.Frame(win, bg=CARD)
+        r_t.pack(fill="x", padx=20, pady=(2, 6))
+        tk.Label(r_t, text="每日推送时间（24小时制）：", bg=CARD, fg=FG).pack(side="left")
+        e_time = ttk.Entry(r_t, width=10)
+        e_time.insert(0, cfg.get("daily_time", "08:00"))
+        e_time.pack(side="left", padx=6)
+        tk.Label(r_t, text="（如 08:00；若 8 点电脑没开，11 点前打开软件会自动补推一次）", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        tk.Radiobutton(win, text="按固定间隔循环采集（适合白天持续追热点）", variable=v_mode, value="interval",
+                       bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(4, 0))
+        r_i = tk.Frame(win, bg=CARD)
+        r_i.pack(fill="x", padx=20, pady=(2, 8))
+        tk.Label(r_i, text="采集间隔（分钟）：", bg=CARD, fg=FG).pack(side="left")
+        e_poll = ttk.Entry(r_i, width=10)
+        e_poll.insert(0, str(cfg.get("poll_minutes", 60)))
+        e_poll.pack(side="left", padx=6)
+
+        ttk.Separator(win, orient="horizontal").pack(fill="x", padx=20, pady=6)
+        v_auto = tk.BooleanVar(value=self._get_autostart())
+        tk.Checkbutton(win, text="开机自动启动软件（确保早上 8 点电脑开着时软件已在后台运行）",
+                       variable=v_auto, bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x")
+
+        v_local = tk.BooleanVar(value=cfg.get("push_local", True))
+        tk.Checkbutton(win, text="到点电脑弹右下角通知卡片，并自动打开日报窗口（无需任何额外配置）",
+                       variable=v_local, bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(4, 0))
+
+        tk.Label(win, text="手机微信推送（可选，不开电脑软件看不到时推到手机）：", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=20, pady=(10, 4))
+        ch_names = ["不推送（仅电脑提醒）", "Server酱 Turbo（推到微信服务通知，推荐）", "PushPlus（推到微信公众号）", "企业微信群机器人"]
+        ch_vals = ["", "serverchan", "pushplus", "wecom"]
+        cur_ch = cfg.get("push_wechat_channel") or ""
+        cur_idx = ch_vals.index(cur_ch) if cur_ch in ch_vals else 0
+        cb_ch = ttk.Combobox(win, values=ch_names, state="readonly", width=36)
+        cb_ch.current(cur_idx)
+        cb_ch.pack(anchor="w", padx=20)
+
+        r_k = tk.Frame(win, bg=CARD)
+        r_k.pack(fill="x", padx=20, pady=(8, 2))
+        tk.Label(r_k, text="Key / Token：", bg=CARD, fg=FG).pack(side="left")
+        e_key = ttk.Entry(r_k, width=48, show="*")
+        e_key.insert(0, cfg.get("push_wechat_key", ""))
+        e_key.pack(side="left", padx=6)
+        sv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r_k, text="显示", variable=sv,
+                        command=lambda: e_key.configure(show="" if sv.get() else "*")).pack(side="left")
+
+        help_lbl = tk.Label(win, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left", wraplength=650)
+        help_lbl.pack(fill="x", padx=20, pady=(6, 4))
+
+        tips = {
+            0: "提示：手机推送依赖电脑在早上 8 点处于开机联网且本软件在运行（可最小化到任务栏）。",
+            1: "获取方法：电脑浏览器打开 https://sct.ftqq.com ，微信扫码登录 → 复制你的 SendKey 粘贴到上面（免费版每天 5 条足够用）。",
+            2: "获取方法：电脑浏览器打开 https://www.pushplus.plus ，微信扫码登录 → 复制一对的 Token 粘贴到上面。",
+            3: "获取方法：企业微信群 → 右上角 ··· → 群机器人 → 添加机器人 → 复制 Webhook 地址粘贴到上面。",
+        }
+
+        def refresh_tip(_=None):
+            help_lbl.configure(text=tips[cb_ch.current()])
+        cb_ch.bind("<<ComboboxSelected>>", refresh_tip)
+        refresh_tip()
+
+        def do_save():
+            ts = e_time.get().strip()
+            if not re.match(r"^\d{1,2}:\d{2}$", ts):
+                messagebox.showerror("格式有误", "每日推送时间请按 HH:MM 格式填写，如 08:00", parent=win)
+                return False
+            hh, mm = ts.split(":")
+            ts_norm = f"{min(23, max(0, int(hh))):02d}:{min(59, max(0, int(mm))):02d}"
+            try:
+                poll = max(5, int(e_poll.get().strip() or "60"))
+            except ValueError:
+                messagebox.showerror("格式有误", "采集间隔必须是整数分钟", parent=win)
+                return False
+            core.save_cfg({
+                "schedule_mode": v_mode.get(),
+                "daily_time": ts_norm,
+                "poll_minutes": poll,
+                "push_local": bool(v_local.get()),
+                "push_wechat_channel": ch_vals[cb_ch.current()],
+                "push_wechat_key": e_key.get().strip(),
+            })
+            try:
+                self._set_autostart(v_auto.get())
+            except Exception as ex:
+                core.log("开机启动设置失败", str(ex)[:100])
+            self.next_run_ts = self._compute_next_run_ts() if ts_norm else time.time() + 3600
+            core.log("定时设置已保存", f"模式={v_mode.get()}，每天 {ts_norm} 推送" if v_mode.get() == "daily" else f"间隔 {poll} 分钟")
+            self.refresh_ui()
+            return True
+
+        def save_and_close():
+            if do_save():
+                win.destroy()
+                messagebox.showinfo("已保存", "定时与推送设置已生效。")
+
+        def save_and_test_remote():
+            if not do_save():
+                return
+            # 仅重新生成当前日报并推送（不触发全量采集），几秒内验证手机微信能否收到
+            def job():
+                ds = core.now_cst().strftime("%Y-%m-%d")
+                _, n = core.make_daily_report(ds)
+                ok, msg = core.push_daily_report_remote(ds, n)
+                core.log("推送测试", msg, state="done" if ok else "error")
+                self.root.after(0, lambda: messagebox.showinfo("推送测试结果" if ok else "推送测试失败", msg, parent=win))
+            threading.Thread(target=job, daemon=True).start()
+
+        btns = tk.Frame(win, bg=CARD)
+        btns.pack(fill="x", padx=20, pady=(6, 10))
+        ttk.Button(btns, text="保存设置", style="Accent.TButton", command=save_and_close).pack(side="left", padx=(0, 10))
+        ttk.Button(btns, text="保存并测试手机推送（不重采集）", command=save_and_test_remote).pack(side="left", padx=4)
+        ttk.Button(btns, text="测试完整定时流程（含采集）", command=lambda: (do_save(), win.destroy(), self.trigger_full_push_test())).pack(side="left", padx=4)
+
     def help_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("使用指南")
@@ -1187,10 +1477,12 @@ class App:
             "   • 粘贴文章链接（最省事、免登录）：复制目标公众号任意一篇文章的链接粘贴进去，\n"
             "     自动识别公众号 ID 与名称，无需 Cookie、无需先关注。\n"
             "   • 名称匹配书架 / 手动 ID：适合已熟悉微信读书接口的用户。\n\n"
-            "3. 查看热点与日报：\n"
-            "   • 列表支持「精选 / 仅公众号 / 全部」切换、关键词搜索、评分或时间排序。\n"
-            "   • 鼠标悬停在标题上可预览摘要；单击右侧看详情；双击直接打开原文。\n"
-            "   • 点「生成今日日报」再「查看今日日报」，可看到精简排版、标题可点击的日报。\n\n"
+            "3. 定时推送（默认每天早上 8 点）：\n"
+            "   • 默认「每天定时推送一次」模式，平时不自动反复搜索，避免打扰。\n"
+            "   • 到点自动先采集最新资讯，再生成近 24 小时精选日报，电脑右下角弹通知卡片并打开日报。\n"
+            "   • 在「定时与推送设置」里可修改推送时间、勾选开机自启，或填入 Server酱 / PushPlus / 企业微信\n"
+            "     Key 把日报推到手机微信。\n"
+            "   • 点「立即采集并分析」可随时手动抓一轮；点「查看今日日报」查看精简可点击链接的日报。\n\n"
             "隐私说明：API Key 与 Cookie 仅保存在本软件所在目录的 config.json，不上传任何第三方。"
         )
         tk.Label(win, text=txt, justify="left", anchor="nw", font=("Microsoft YaHei UI", 10),
