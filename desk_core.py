@@ -65,6 +65,12 @@ DEFAULT_CFG = {
     "push_local": True,            # 桌面弹通知卡片 + 自动打开日报
     "push_wechat_channel": "",     # "" / "serverchan" / "pushplus" / "wecom"
     "push_wechat_key": "",         # SendKey / PushPlus Token / 企业微信机器人 Webhook
+    "video_hot_enabled": True,     # 采集视频热点（B站热门、抖音热搜话题、头条热榜）
+    "video_hot_limit": 12,         # 每个平台最多取多少条视频热点
+    "video_hot_rss": True,         # 视频热点是否进入日报「视频热点」区块
+    "vision_base_url": "",         # 可选：OpenAI 兼容多模态接口地址（用于「看画面」解读视频封面）
+    "vision_api_key": "",
+    "vision_model": "",
 }
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -165,6 +171,14 @@ def init_db():
         conn.commit()
     except Exception:
         pass
+    # 视频热点相关字段：封面、UP主、时长、平台热度
+    for col, decl in (("cover", "TEXT"), ("author", "TEXT"),
+                      ("duration_sec", "INTEGER DEFAULT 0"), ("heat", "INTEGER DEFAULT 0")):
+        try:
+            conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
+        except Exception:
+            pass
+    conn.commit()
     conn.execute("""CREATE TABLE IF NOT EXISTS mps (
         id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2', enabled INTEGER DEFAULT 1
     )""")
@@ -421,10 +435,14 @@ def insert_articles(items):
     for a in items:
         try:
             cur = conn.execute("""INSERT OR IGNORE INTO articles
-                (id,source,source_type,title,url,published,summary,body,created_at,collected_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (id,source,source_type,title,url,published,summary,body,created_at,collected_at,
+                 cover,author,duration_sec,heat)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (a["id"], a["source"], a["source_type"], a["title"], a["url"],
-                 a["published"], a["summary"], a["body"], a["created_at"], now_iso))
+                 a["published"], a.get("summary") or a.get("title") or "（无简介）",
+                 a["body"], a["created_at"], now_iso,
+                 a.get("cover", ""), a.get("author", ""),
+                 int(a.get("duration_sec", 0) or 0), int(a.get("heat", 0) or 0)))
             n += max(0, cur.rowcount)
         except Exception:
             pass
@@ -475,8 +493,10 @@ def analyze_pending(limit=40):
     init_db()
     conn = sqlite3.connect(DB_PATH, timeout=30)
     rows = conn.execute(
-        "SELECT id,source,title,summary,body FROM articles WHERE analyzed=0 ORDER BY created_at DESC LIMIT ?",
-        (limit,)).fetchall()
+        "SELECT id,source,title,summary,body FROM articles WHERE analyzed=0 "
+        f"AND source_type NOT IN ({','.join('?' * len(VIDEO_TYPES))}) "
+        "ORDER BY created_at DESC LIMIT ?",
+        (*VIDEO_TYPES, limit)).fetchall()
     conn.close()
     if not rows:
         return 0, 0
@@ -509,6 +529,180 @@ def analyze_pending(limit=40):
             done += 1
             selected += is_sel
     return done, selected
+
+
+def collect_video_hot(limit=None):
+    """采集视频热点（B 站热门视频 + 抖音热搜话题 + 头条热榜）。返回新增条数。"""
+    import video_core
+    cfg = get_cfg()
+    limit = int(limit or cfg.get("video_hot_limit", 20) or 20)
+    items, errors = video_core.fetch_hot_videos(limit=limit)
+    for e in errors:
+        log("视频源采集失败", str(e)[:120])
+    n = insert_articles(items)
+    vids = sum(1 for i in items if i["source_type"] == "video")
+    topics = sum(1 for i in items if i["source_type"] == "video_topic")
+    news = sum(1 for i in items if i["source_type"] == "hot_news")
+    log("视频热点采集完成", f"视频 {vids} 条 · 话题 {topics} 条 · 热点新闻 {news} 条，新增 {n} 条")
+    return n
+
+
+VIDEO_TYPES = ("video", "video_topic", "hot_news")
+
+
+def _vision_describe(cover_url, title, desc):
+    """可选：调用 OpenAI 兼容多模态接口解读视频封面画面（未配置则跳过）。
+
+    这是「看视频实操」的第一版实现：无需 ffmpeg，直接用平台封面图做画面级理解。
+    """
+    cfg = get_cfg()
+    base = (cfg.get("vision_base_url") or "").strip()
+    key = (cfg.get("vision_api_key") or "").strip()
+    model = (cfg.get("vision_model") or "").strip()
+    if not (base and key and model and cover_url):
+        return ""
+    prompt = ("这是一条热门视频的封面画面。请用中文简要说明画面里发生了什么、涉及哪些关键信息"
+              "（人物、场景、数据、字幕要点），80-120字，只描述你确实看到的内容，不要臆测。")
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": f"{prompt}\n视频标题：{title}\n简介：{(desc or '')[:200]}"},
+            {"type": "image_url", "image_url": {"url": cover_url}},
+        ]}],
+        "max_tokens": 500,
+        "temperature": 0.2,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        base.rstrip("/") + "/chat/completions", data=body,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            d = json.loads(resp.read().decode("utf-8"))
+        return ((d.get("choices") or [{}])[0].get("message", {}).get("content") or "").strip()
+    except Exception as e:
+        log("画面解读失败", str(e)[:120])
+        return ""
+
+
+def analyze_video_one(art):
+    """为一条视频/话题生成「视频摘要 + AI 相关度」，返回 dict。"""
+    cfg = get_cfg()
+    key = cfg.get("deepseek_api_key", "")
+    if not key:
+        return None
+    prompt = (
+        "你是资深科技热点编辑。下面是一条来自热榜的热门视频或热点话题（只有标题与简介，没有画面）。"
+        "请输出严格 JSON：{\"ai_related\": true/false, \"score\": 0-10（与 AI/大模型/芯片算力/机器人/前沿科技的相关度）, "
+        "\"summary_zh\": \"100-160字中文视频摘要：只客观描述这条视频/话题讲的是什么、有什么关键信息或看点，"
+        "不要评价它与 AI 是否相关，不要写『与AI无关』之类的话，不要编造画面中不存在的内容\"}。"
+        "只输出 JSON，不要 Markdown 代码块。\n"
+        f"平台：{art['source']}\n标题：{art['title']}\n简介：{(art.get('summary') or '')[:600]}\n"
+        f"补充信息：{(art.get('body') or '')[:400]}"
+    )
+    body = json.dumps({
+        "model": cfg.get("deepseek_model") or DEFAULT_CFG["deepseek_model"],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 700,
+        "temperature": 0.2,
+    }).encode("utf-8")
+    base_url = cfg.get("deepseek_base_url") or DEFAULT_CFG["deepseek_base_url"]
+    req = urllib.request.Request(
+        base_url.rstrip("/") + "/chat/completions", data=body,
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        d = json.loads(resp.read().decode("utf-8"))
+    content = (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+    m = re.search(r"\{.*\}", content, re.S)
+    if not m:
+        return None
+    try:
+        r = json.loads(m.group(0))
+    except Exception:
+        return None
+    summary = str(r.get("summary_zh", "") or "").strip()
+    # 模型偶尔返回 "-" / "无" 之类的空摘要，视为无效，走一次重试
+    if not summary or summary in ("-", "无", "无。", "暂无", "null", "None") or len(summary) < 20:
+        summary = ""
+    if not summary:
+        return None
+    if art.get("cover") and cfg.get("vision_base_url") and cfg.get("vision_api_key"):
+        desc = _vision_describe(art["cover"], art["title"], art.get("summary", ""))
+        if desc:
+            summary = (summary + " 画面解读：" + desc)[:420]
+    return {"ai_related": bool(r.get("ai_related")),
+            "score": float(r.get("score", 0)),
+            "summary_zh": summary}
+
+
+def analyze_videos(limit=40):
+    """分析待处理的视频热点条目，返回 (分析数, 入选数)。
+
+    按来源类型分配配额，避免 B 站高播放视频把配额吃光、抖音话题与头条一直排不上队。
+    """
+    init_db()
+    quota = {"video": max(1, int(limit * 0.55)),
+             "video_topic": max(1, int(limit * 0.25)),
+             "hot_news": max(1, limit - int(limit * 0.55) - int(limit * 0.25))}
+    rows = []
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    for st, q in quota.items():
+        part = conn.execute(
+            "SELECT id,source,source_type,title,summary,body,cover FROM articles "
+            "WHERE analyzed=0 AND source_type=? ORDER BY heat DESC, created_at DESC LIMIT ?",
+            (st, q)).fetchall()
+        rows.extend(part)
+    conn.close()
+    if not rows:
+        return 0, 0
+    if not get_cfg().get("deepseek_api_key"):
+        log("未配置 API Key，跳过视频摘要生成")
+        return 0, 0
+    done = 0
+    hits = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = {}
+        for r in rows:
+            art = {"id": r[0], "source": r[1], "source_type": r[2], "title": r[3],
+                   "summary": r[4] or "", "body": r[5] or "", "cover": r[6] or ""}
+            futs[ex.submit(analyze_video_one, art)] = r[0]
+        for fut in concurrent.futures.as_completed(futs):
+            aid = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as e:
+                log("视频摘要生成失败", str(e)[:120])
+                res = None
+            if not res:
+                # 摘要无效：重试一次，仍失败则用原始简介兜底，保证列表不出现空摘要
+                try:
+                    res = analyze_video_one({
+                        "id": aid, "source": next((r[1] for r in rows if r[0] == aid), ""),
+                        "source_type": "video", "title": next((r[3] for r in rows if r[0] == aid), ""),
+                        "summary": next((r[4] for r in rows if r[0] == aid), "") or "",
+                        "body": next((r[5] for r in rows if r[0] == aid), "") or "",
+                        "cover": next((r[6] for r in rows if r[0] == aid), "") or ""})
+                except Exception:
+                    res = None
+            if not res:
+                fallback = next((r[4] for r in rows if r[0] == aid), "") or ""
+                if not fallback.strip():
+                    fallback = next((r[3] for r in rows if r[0] == aid), "") or "（暂无简介）"
+                conn = sqlite3.connect(DB_PATH, timeout=30)
+                conn.execute("UPDATE articles SET analyzed=1, summary=? WHERE id=?",
+                             (fallback[:300], aid))
+                conn.commit()
+                conn.close()
+                done += 1
+                continue
+            conn = sqlite3.connect(DB_PATH, timeout=30)
+            conn.execute(
+                "UPDATE articles SET score=?, ai_related=?, analyzed=1, summary=? WHERE id=?",
+                (res["score"], 1 if res["ai_related"] else 0, res["summary_zh"], aid))
+            conn.commit()
+            conn.close()
+            done += 1
+            hits += 1 if res["ai_related"] else 0
+    return done, hits
 
 
 def run_cycle(analyze_limit=None):
@@ -551,11 +745,19 @@ def run_cycle(analyze_limit=None):
         n_rss = insert_articles(rss_items)
         log("采集完成", f"公众号新增 {n_mp} 条，RSS 新增 {n_rss} 条",
             counters={"mp_new": n_mp, "rss_new": n_rss, "rss_scanned": done_cnt})
+        n_video = 0
+        if get_cfg().get("video_hot_enabled", True):
+            try:
+                n_video = collect_video_hot()
+            except Exception as e:
+                log("视频热点采集失败", str(e)[:150])
         if analyze_limit is None:
             analyze_limit = 120 if get_cfg().get("schedule_mode", "daily") == "daily" else 40
         analyzed, selected = analyze_pending(limit=analyze_limit)
-        log("AI 分析完成", f"分析 {analyzed} 条，入选 {selected} 条",
-            state="done", counters={"analyzed": analyzed, "selected": selected})
+        v_done, v_hit = analyze_videos(limit=min(30, analyze_limit))
+        log("AI 分析完成", f"图文分析 {analyzed} 条（入选 {selected}），视频摘要 {v_done} 条（AI 相关 {v_hit}）",
+            state="done", counters={"analyzed": analyzed, "selected": selected,
+                                    "video_new": n_video, "video_analyzed": v_done})
         return True
     except Exception as e:
         STATUS["error"] = str(e)
@@ -577,6 +779,62 @@ def _short_brief(text, limit=90):
         if pos > 30:
             return cut[:pos] + ("。" if sep == "。" else "")
     return cut + "…"
+
+
+def _report_video_section(date_str, is_today):
+    """日报中的「视频热点」区块：视频链接 + 视频摘要。"""
+    try:
+        import video_core
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        cols = "source,source_type,title,url,summary,heat,score,ai_related"
+        if is_today:
+            since = (now_cst() - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+            rows = conn.execute(
+                f"SELECT {cols} FROM articles "
+                f"WHERE source_type IN ({','.join('?' * len(VIDEO_TYPES))}) "
+                "AND COALESCE(collected_at, created_at)>=? "
+                "ORDER BY ai_related DESC, score DESC, heat DESC LIMIT 24",
+                (*VIDEO_TYPES, since)).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT {cols} FROM articles "
+                f"WHERE source_type IN ({','.join('?' * len(VIDEO_TYPES))}) "
+                "AND substr(COALESCE(collected_at, created_at),1,10)=? "
+                "ORDER BY ai_related DESC, score DESC, heat DESC LIMIT 24",
+                (*VIDEO_TYPES, date_str)).fetchall()
+        conn.close()
+    except Exception as e:
+        log("视频热点区块生成失败", str(e)[:100])
+        return []
+    if not rows:
+        return []
+    vids = [r for r in rows if r[1] == "video"]
+    topics = [r for r in rows if r[1] == "video_topic"]
+    news = [r for r in rows if r[1] == "hot_news"]
+    out = ["## 视频热点（点击直接观看）", ""]
+    if vids:
+        out += ["### 热门视频", ""]
+        for src, _st, title, url, summary, heat, score, ai_rel in vids[:8]:
+            t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+            mark = " · AI 相关" if ai_rel else ""
+            out.append(f"- [{t}]({url})　`热度 {video_core.fmt_heat(heat)}` · {src}{mark}")
+            brief = _short_brief(summary, 110)
+            if brief:
+                out.append(f"  {brief}")
+        out.append("")
+    if topics:
+        out += ["### 抖音热点话题（点击进入话题视频流）", ""]
+        for src, _st, title, url, summary, heat, score, ai_rel in topics[:6]:
+            t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+            out.append(f"- [{t}]({url})　`热度 {video_core.fmt_heat(heat)}`")
+        out.append("")
+    if news:
+        out += ["### 全网热榜新闻", ""]
+        for src, _st, title, url, summary, heat, score, ai_rel in news[:5]:
+            t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+            out.append(f"- [{t}]({url})　`热度 {video_core.fmt_heat(heat)}`")
+        out.append("")
+    return out
 
 
 def make_daily_report(date_str=None):
@@ -630,6 +888,8 @@ def make_daily_report(date_str=None):
             t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
             lines.append(f"- [{t}]({url})　`{score:.1f}` · {src}")
         lines.append("")
+    if get_cfg().get("video_hot_rss", True):
+        lines += _report_video_section(date_str, is_today)
     path = os.path.join(REPORT_DIR, f"{date_str}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))

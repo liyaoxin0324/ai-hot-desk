@@ -12,6 +12,7 @@ from tkinter import ttk, messagebox
 
 import desk_core as core
 import qrcodegen
+import video_core
 from weread_qr import WereadQRLogin
 
 APP_VERSION = "1.3.0"
@@ -196,6 +197,7 @@ class App:
                    command=lambda: self.add_mp_dialog(0)).pack(side="left", padx=(0, 6))
         ttk.Button(bar1, text="扫码授权·勾选公众号", command=lambda: self.add_mp_dialog(0)).pack(side="left", padx=4)
         ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(3)).pack(side="left", padx=4)
+        ttk.Button(bar1, text="抓取视频热点", command=self.trigger_video_hot).pack(side="left", padx=4)
         ttk.Button(bar1, text="更新Cookie", command=self.cookie_dialog).pack(side="left", padx=4)
         ttk.Separator(bar1, orient="vertical").pack(side="left", fill="y", padx=8, pady=3)
         ttk.Button(bar1, text="生成今日日报", command=self.trigger_report).pack(side="left", padx=4)
@@ -208,7 +210,7 @@ class App:
         tk.Label(bar2, text="视图：", bg=CARD, fg=MUTED).pack(side="left")
         self.v_filter = tk.StringVar(value="精选热点（AI筛选）")
         cb = ttk.Combobox(bar2, textvariable=self.v_filter, state="readonly", width=18,
-                          values=("精选热点（AI筛选）", "仅公众号文章", "全部文章（最新入库）"))
+                          values=("精选热点（AI筛选）", "仅公众号文章", "视频热点（热门视频/话题）", "全部文章（最新入库）"))
         cb.pack(side="left", padx=(2, 12))
         cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_articles(force=True))
 
@@ -255,7 +257,7 @@ class App:
 
         cols = ("score", "source", "title", "published")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
-        for cid, txt, w, st in (("score", "评分", 62, False), ("source", "来源", 135, True),
+        for cid, txt, w, st in (("score", "评分/热度", 76, False), ("source", "来源", 135, True),
                                 ("title", "标题", 580, True), ("published", "发布时间", 130, False)):
             self.tree.heading(cid, text=txt)
             self.tree.column(cid, width=w, stretch=st, anchor="center" if cid == "score" else "w")
@@ -275,7 +277,7 @@ class App:
         rh.pack(fill="x", padx=14, pady=(10, 4))
         tk.Label(rh, text="热点详情", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
         ttk.Button(rh, text="复制链接", command=self.copy_link).pack(side="right", padx=(6, 0))
-        ttk.Button(rh, text="打开原文", style="Accent.TButton", command=self.open_url).pack(side="right")
+        ttk.Button(rh, text="打开原文 / 视频", style="Accent.TButton", command=self.open_url).pack(side="right")
 
         self.d_title = tk.Label(right, text="点击左侧任意一条热点查看详情", bg=CARD, fg=FG,
                                 font=("Microsoft YaHei UI", 12, "bold"), wraplength=460, justify="left", anchor="nw")
@@ -436,17 +438,28 @@ class App:
     # ---------------- 数据与刷新 ----------------
     def query_articles(self):
         mode = self.v_filter.get()
+        video_types = ",".join("?" * len(core.VIDEO_TYPES))
         if mode.startswith("精选"):
             where = "WHERE selected=1"
+            params = ()
         elif mode.startswith("仅公众号"):
             where = "WHERE source_type='mp'"
+            params = ()
+        elif mode.startswith("视频热点"):
+            where = f"WHERE source_type IN ({video_types})"
+            params = core.VIDEO_TYPES
         else:
             where = ""
-        order = "ORDER BY score DESC, created_at DESC" if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC"
+            params = ()
+        if mode.startswith("视频热点"):
+            order = ("ORDER BY analyzed DESC, score DESC, heat DESC"
+                     if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC")
+        else:
+            order = "ORDER BY score DESC, created_at DESC" if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC"
         conn = sqlite3.connect(core.DB_PATH, timeout=30)
         rows = conn.execute(
-            f"SELECT id,score,source,title,published,url,summary,body FROM articles {where} {order} LIMIT 500"
-        ).fetchall()
+            f"SELECT id,score,source,title,published,url,summary,body,source_type,heat,analyzed "
+            f"FROM articles {where} {order} LIMIT 500", params).fetchall()
         conn.close()
         kw = self.v_search.get().strip().lower()
         if kw:
@@ -513,8 +526,10 @@ class App:
         if force or existing != want:
             self.tree.delete(*self.tree.get_children())
             for i, r in enumerate(rows):
+                is_video = r[8] in core.VIDEO_TYPES
+                shown = video_core.fmt_heat(r[9]) if is_video else f"{r[1]:.1f}"
                 self.tree.insert("", "end", iid=r[0], values=(
-                    f"{r[1]:.1f}", r[2], r[3], core.fmt_pub_display(r[4])), tags=("odd" if i % 2 == 0 else "even",))
+                    shown, r[2], r[3], core.fmt_pub_display(r[4])), tags=("odd" if i % 2 == 0 else "even",))
             if cur_iid and cur_iid in want:
                 self.tree.selection_set(cur_iid)
                 self.tree.see(cur_iid)
@@ -530,16 +545,29 @@ class App:
         if not r:
             return
         self.cur_row = r
-        _, score, source, title, published, url, summary, body = r
+        _, score, source, title, published, url, summary, body = r[:8]
+        source_type = r[8] if len(r) > 8 else ""
+        heat = r[9] if len(r) > 9 else 0
         self.d_title.configure(text=title or "")
-        self.d_meta.configure(text=f"来源：{source}    ｜    评分：{score:.1f}    ｜    时间：{core.fmt_pub_display(published)}")
-        sum_txt = summary.strip() if summary else "（该条尚未生成 AI 摘要，可查看下方原文内容节选或点击「打开原文」）"
+        if source_type in core.VIDEO_TYPES:
+            kind = {"video": "热门视频", "video_topic": "抖音热点话题", "hot_news": "全网热榜新闻"}.get(source_type, "视频热点")
+            rel = f"　AI 相关度：{score:.1f}" if len(r) > 10 and r[10] else ""
+            meta = f"来源：{source}　｜　类型：{kind}　｜　热度：{video_core.fmt_heat(heat)}{rel}"
+        else:
+            meta = f"来源：{source}　｜　评分：{score:.1f}"
+        self.d_meta.configure(text=meta + f"    ｜    时间：{core.fmt_pub_display(published)}")
+        if source_type in core.VIDEO_TYPES:
+            sum_txt = summary.strip() if summary else "（该条尚未生成视频摘要，可先点「抓取视频热点」生成）"
+        else:
+            sum_txt = summary.strip() if summary else "（该条尚未生成 AI 摘要，可查看下方原文内容节选或点击「打开原文」）"
         self.d_sum.configure(state="normal")
         self.d_sum.delete("1.0", "end")
         self.d_sum.insert("end", sum_txt)
         self.d_sum.configure(state="disabled")
 
         body_txt = (body or "").strip()
+        if source_type in core.VIDEO_TYPES and url:
+            body_txt = f"视频/话题链接：{url}\n\n" + body_txt
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
         self.detail.insert("end", body_txt[:1600] if body_txt else "（暂无正文节选，双击列表或点击「打开原文」查看完整文章）")
@@ -613,6 +641,24 @@ class App:
 
     def trigger_run(self):
         self.run_bg(core.run_cycle, "用户点击「立即采集并分析」")
+
+    def trigger_video_hot(self):
+        """只抓取视频热点并生成视频摘要（不跑 RSS 全量采集）。"""
+        def job():
+            core.init_db()
+            n = core.collect_video_hot()
+            done, hit = core.analyze_videos(limit=24)
+            core.log("视频热点已更新", f"新增 {n} 条，生成摘要 {done} 条（AI 相关 {hit} 条）")
+
+            def after():
+                self.v_filter.set("视频热点（热门视频/话题）")
+                self.refresh_articles(force=True)
+                self.refresh_ui()
+                messagebox.showinfo("视频热点已更新",
+                                    f"新增 {n} 条热点，生成视频摘要 {done} 条。\n"
+                                    "列表已切换到「视频热点」，双击条目可直接打开视频链接。")
+            self.root.after(0, after)
+        self.run_bg(job, "正在抓取 B 站热门 / 抖音热搜 / 头条热榜…")
 
     def trigger_report(self):
         def job():
@@ -1387,8 +1433,8 @@ class App:
     def schedule_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("定时与推送设置")
-        win.geometry("700x640")
-        win.minsize(660, 600)
+        win.geometry("700x860")
+        win.minsize(660, 760)
         win.transient(self.root)
         win.configure(bg=CARD)
         try:
@@ -1428,6 +1474,39 @@ class App:
         v_local = tk.BooleanVar(value=cfg.get("push_local", True))
         tk.Checkbutton(win, text="到点电脑弹右下角通知卡片，并自动打开日报窗口（无需任何额外配置）",
                        variable=v_local, bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(4, 0))
+
+        v_video = tk.BooleanVar(value=cfg.get("video_hot_enabled", True))
+        tk.Checkbutton(win, text="采集视频热点（B 站热门视频 + 抖音热搜话题 + 头条热榜，含视频链接与视频摘要）",
+                       variable=v_video, bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(8, 0))
+        r_v = tk.Frame(win, bg=CARD)
+        r_v.pack(fill="x", padx=20, pady=(2, 4))
+        tk.Label(r_v, text="每个平台最多取：", bg=CARD, fg=FG).pack(side="left")
+        e_vlim = ttk.Entry(r_v, width=8)
+        e_vlim.insert(0, str(cfg.get("video_hot_limit", 20)))
+        e_vlim.pack(side="left", padx=6)
+        tk.Label(r_v, text="条　｜　视频热点会出现在日报「视频热点」区块", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        tk.Label(win, text="画面解读（可选，用于「看视频实操」）：填入 OpenAI 兼容多模态接口后，"
+                           "软件会用视频封面图让模型解读画面并补充进摘要。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left", wraplength=650).pack(
+                     anchor="w", padx=20, pady=(6, 2))
+        r_vi = tk.Frame(win, bg=CARD)
+        r_vi.pack(fill="x", padx=20)
+        tk.Label(r_vi, text="接口地址：", bg=CARD, fg=FG).pack(side="left")
+        e_vurl = ttk.Entry(r_vi, width=34)
+        e_vurl.insert(0, cfg.get("vision_base_url", ""))
+        e_vurl.pack(side="left", padx=6)
+        tk.Label(r_vi, text="模型：", bg=CARD, fg=FG).pack(side="left", padx=(8, 0))
+        e_vmodel = ttk.Entry(r_vi, width=18)
+        e_vmodel.insert(0, cfg.get("vision_model", ""))
+        e_vmodel.pack(side="left", padx=6)
+        r_vk = tk.Frame(win, bg=CARD)
+        r_vk.pack(fill="x", padx=20, pady=(4, 6))
+        tk.Label(r_vk, text="API Key：", bg=CARD, fg=FG).pack(side="left")
+        e_vkey = ttk.Entry(r_vk, width=48, show="*")
+        e_vkey.insert(0, cfg.get("vision_api_key", ""))
+        e_vkey.pack(side="left", padx=6)
 
         tk.Label(win, text="手机微信推送（可选，不开电脑软件看不到时推到手机）：", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=20, pady=(10, 4))
         ch_names = ["不推送（仅电脑提醒）", "Server酱 Turbo（推到微信服务通知，推荐）", "PushPlus（推到微信公众号）", "企业微信群机器人"]
@@ -1482,6 +1561,11 @@ class App:
                 "push_local": bool(v_local.get()),
                 "push_wechat_channel": ch_vals[cb_ch.current()],
                 "push_wechat_key": e_key.get().strip(),
+                "video_hot_enabled": bool(v_video.get()),
+                "video_hot_limit": max(3, min(50, int(e_vlim.get().strip() or "20"))),
+                "vision_base_url": e_vurl.get().strip(),
+                "vision_api_key": e_vkey.get().strip(),
+                "vision_model": e_vmodel.get().strip(),
             })
             try:
                 self._set_autostart(v_auto.get())
