@@ -14,7 +14,7 @@ import desk_core as core
 import qrcodegen
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 BG = "#F2F5F9"
 CARD = "#FFFFFF"
@@ -786,8 +786,14 @@ class App:
         win.configure(bg=CARD)
         self._dialog_icon(win)
 
+        mp_header = tk.Frame(win, bg=SOFT_BLUE, highlightbackground="#DBEAFE", highlightthickness=1)
+        mp_header.pack(fill="x", padx=16, pady=(14, 10))
+        tk.Label(mp_header, text="公众号中心", bg=SOFT_BLUE, fg=FG,
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        tk.Label(mp_header, text="扫码后自动同步微信读书书架 · 已添加公众号即时标记 · 无需手动复制 Cookie",
+                 bg=SOFT_BLUE, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(0, 10))
         nb = ttk.Notebook(win)
-        nb.pack(fill="both", expand=True, padx=12, pady=(10, 4))
+        nb.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
         qr_state = {"session": None, "gen": 0, "items": [], "filtered": []}
 
@@ -824,8 +830,15 @@ class App:
         qr_canvas.pack(pady=4)
         qr_canvas.create_text(122, 122, text="正在生成二维码…", fill=MUTED, font=FONT_MAIN)
         v_qr_status = tk.StringVar(value="准备扫码…")
-        tk.Label(left_qr, textvariable=v_qr_status, bg="#F8FAFC", fg=ACCENT, font=("Microsoft YaHei UI", 9, "bold"),
-                 wraplength=260, justify="center").pack(pady=(8, 6))
+        v_qr_detail = tk.StringVar(value="正在准备微信读书连接")
+        status_card = tk.Frame(left_qr, bg=CARD, highlightbackground="#DBEAFE", highlightthickness=1)
+        status_card.pack(fill="x", padx=12, pady=(8, 6))
+        tk.Label(status_card, textvariable=v_qr_status, bg=CARD, fg=ACCENT,
+                 font=("Microsoft YaHei UI", 9, "bold"), wraplength=240, justify="left").pack(
+                     anchor="w", padx=10, pady=(8, 2))
+        tk.Label(status_card, textvariable=v_qr_detail, bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8), wraplength=240, justify="left").pack(
+                     anchor="w", padx=10, pady=(0, 8))
 
         btn_qr = tk.Frame(left_qr, bg="#F8FAFC")
         btn_qr.pack(pady=(4, 8))
@@ -852,6 +865,10 @@ class App:
         lb_qr.configure(yscrollcommand=lsb.set)
         lb_qr.pack(side="left", fill="both", expand=True)
         lsb.pack(side="right", fill="y")
+        qr_empty = tk.Label(lb_frame, text="公众号列表将在这里显示\n\n扫码成功后自动加载；如果书架为空，\n可在微信读书关注公众号后点「重新读取」。",
+                            bg="#F8FAFC", fg=MUTED, font=("Microsoft YaHei UI", 10),
+                            justify="center", wraplength=330)
+        qr_empty.place(relx=0.5, rely=0.45, anchor="center")
 
         def apply_qr_filter(_e=None):
             kw = v_qr_search.get().strip().lower()
@@ -859,6 +876,12 @@ class App:
             qr_state["filtered"] = [it for it in qr_state["items"] if kw in it["name"].lower() or kw in it["id"].lower()]
             lb_qr.selection_clear(0, "end")
             lb_qr.delete(0, "end")
+            if not qr_state["filtered"]:
+                if qr_empty.winfo_exists():
+                    qr_empty.lift()
+                v_sel_info.set("暂无公众号")
+            else:
+                qr_empty.lower()
             auto_n = 0
             for idx, it in enumerate(qr_state["filtered"]):
                 is_ex = it["id"] in ex
@@ -876,22 +899,36 @@ class App:
             f"当前手动选中 {len(lb_qr.curselection())} 个（列表共 {len(qr_state['filtered'])} 项）"))
 
         def load_shelf_into_qr():
-            v_qr_status.set("正在读取微信读书书架…")
+            qr_state["load_gen"] = qr_state.get("load_gen", 0) + 1
+            load_gen = qr_state["load_gen"]
+            v_qr_status.set("正在读取公众号…")
+            v_qr_detail.set("正在同步你的微信读书书架，请稍候")
 
             def job():
                 try:
                     shelf = core.weread_shelf_mps(force=True)
                     items = [{"id": x["id"], "name": x["name"]} for x in shelf]
                 except Exception as e:
-                    ui_call(win, lambda: v_qr_status.set(f"读取书架失败：{str(e)[:36]}\n请用微信扫码左侧二维码"))
+                    if qr_state["load_gen"] != load_gen:
+                        return
+                    def failed():
+                        v_qr_status.set("暂时无法读取公众号")
+                        v_qr_detail.set("请扫码重新登录，或点「不扫码·直接读书架」重试")
+                        qr_empty.configure(text="读取失败\n\n请扫描左侧二维码重新登录，\n或切换到「粘贴文章链接」免登录添加。")
+                        qr_empty.lift()
+                    ui_call(win, failed)
                     return
 
                 def done():
+                    if qr_state["load_gen"] != load_gen:
+                        return
                     qr_state["items"] = items
-                    v_qr_status.set(f"已获取书架：{len(items)} 个公众号")
+                    v_qr_status.set(f"已同步 {len(items)} 个公众号" if items else "书架中暂无公众号")
+                    v_qr_detail.set("未添加的已默认勾选，确认后点击右下角添加" if items else "请先在微信读书关注公众号，然后重新读取")
+                    qr_empty.configure(text="书架中暂无公众号\n\n请先在微信读书关注公众号后重新读取，\n或使用「粘贴文章链接」直接添加。")
                     apply_qr_filter()
-                    if not items:
-                        v_qr_status.set("书架里暂未发现公众号。\n可先在微信读书关注公众号后重试，或去第 2 个页签粘贴文章链接添加。")
+                    core.log("公众号书架已同步", f"共 {len(items)} 个公众号")
+                    self.refresh_ui()
                 ui_call(win, done)
             threading.Thread(target=job, daemon=True).start()
 
@@ -904,6 +941,7 @@ class App:
             qr_canvas.delete("all")
             qr_canvas.create_text(122, 122, text="正在获取二维码…", fill=MUTED, font=FONT_MAIN)
             v_qr_status.set("正在连接微信服务器…")
+            v_qr_detail.set("正在获取本次登录二维码")
 
             def worker():
                 try:
@@ -916,7 +954,8 @@ class App:
 
                 def draw():
                     draw_qr(qr_canvas, url, 244)
-                    v_qr_status.set("请用微信「扫一扫」扫描上方二维码")
+                    v_qr_status.set("请用微信「扫一扫」扫码")
+                    v_qr_detail.set("扫码后在手机上确认登录，公众号会自动显示")
                 ui_call(win, draw)
 
                 start_t = time.time()
@@ -940,7 +979,8 @@ class App:
                         core.log("微信扫码登录成功", "Cookie 已自动保存并刷新")
 
                         def after_login():
-                            v_qr_status.set("登录成功！正在读取你的公众号列表…")
+                            v_qr_status.set("登录成功，正在同步公众号")
+                            v_qr_detail.set("授权已保存，正在读取书架，请稍候")
                             load_shelf_into_qr()
                         ui_call(win, after_login)
                         return
@@ -965,6 +1005,8 @@ class App:
             core.log("公众号添加完成", f"勾选 {len(recs)} 个，新增 {n} 个")
             messagebox.showinfo("添加成功", f"已勾选 {len(recs)} 个，成功新增 {n} 个公众号！\n点击主界面「立即采集并分析」即可抓取。", parent=win)
             apply_qr_filter()
+            reload_mgr()
+            self.refresh_ui()
 
         def select_all_unadded():
             lb_qr.selection_clear(0, "end")
@@ -1157,7 +1199,14 @@ class App:
         nb.select(tab_index)
         reload_mgr()
         if tab_index == 0:
-            win.after(200, start_qr_flow)
+            if core.get_cfg().get("weread_cookie"):
+                qr_canvas.delete("all")
+                qr_canvas.create_text(122, 122, text="已保存登录状态\n\n可点击下方「刷新二维码」重新授权",
+                                      fill=MUTED, font=FONT_MAIN, justify="center")
+                win.after(200, load_shelf_into_qr)
+            else:
+                v_qr_detail.set("登录后会自动读取公众号，无需手动复制 Cookie")
+                win.after(200, start_qr_flow)
 
     # ---------------- 扫码登录独立窗口（仅刷新 Cookie） ----------------
     def qr_login_window(self):
@@ -1191,8 +1240,10 @@ class App:
                     return
 
                 def d():
+                    if holder["gen"] != my_gen or not win.winfo_exists():
+                        return
                     draw_qr(canvas, url, 244)
-                    v_st.set("请用微信扫码")
+                    v_st.set("请用微信扫码，登录后自动展示公众号")
                 ui_call(win, d)
                 t0 = time.time()
                 while not sess.stop_event.is_set() and time.time() - t0 < 300:
@@ -1206,9 +1257,11 @@ class App:
                         core.save_cfg({"weread_cookie": res["cookie"]})
                         core.log("扫码更新 Cookie 成功")
                         def ok_done():
-                            if win.winfo_exists():
-                                v_st.set("登录成功，Cookie 已保存！")
-                                win.after(1200, lambda: win.destroy() if win.winfo_exists() else None)
+                            if not win.winfo_exists():
+                                return
+                            v_st.set("登录成功，正在打开公众号列表…")
+                            self.add_mp_dialog(0)
+                            win.after(300, win.destroy)
                         ui_call(win, ok_done)
                         return
                     elif st in ("error", "need_otp"):

@@ -283,10 +283,20 @@ def weread_shelf_mps(force=False):
         if data.get("errCode") or data.get("errcode") or (data.get("errMsg") and not data.get("books")):
             raise RuntimeError(f"微信读书返回错误：{data.get('errMsg') or data.get('errCode')}（请检查 Cookie 是否过期）")
         items = []
-        for b in data.get("books", []):
-            bid = str(b.get("bookId", ""))
-            if bid.startswith("MP_WXS_"):
-                items.append({"id": bid, "name": b.get("title") or bid})
+        seen = set()
+        # 微信读书曾在 data/books 与 books 之间切换；兼容两种结构，
+        # 避免接口正常返回但 GUI 误判为空书架。
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        books = payload.get("books") or payload.get("bookList") or payload.get("items") or []
+        if isinstance(books, dict):
+            books = list(books.values())
+        for b in books:
+            if not isinstance(b, dict):
+                continue
+            bid = str(b.get("bookId") or b.get("id") or "")
+            if bid.startswith("MP_WXS_") and bid not in seen:
+                seen.add(bid)
+                items.append({"id": bid, "name": b.get("title") or b.get("name") or bid})
         SHELF_CACHE.update({"ts": time.time(), "items": items})
         return items
     except Exception as e:
