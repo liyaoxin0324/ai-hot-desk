@@ -6,6 +6,51 @@
 
 ![软件界面截图](docs/screenshot.png)
 
+## 界面一览
+
+<details>
+<summary><b>卡片视图</b>（封面卡片 · 双列排布）</summary>
+
+![卡片视图](docs/screenshot-cards.png)
+
+</details>
+
+<details>
+<summary><b>七套主题</b>（浅色 / 深色 / 春绿 / 浅桃红 / 牛皮纸 / 雾蓝 / 薰衣草，即时预览可切）</summary>
+
+![主题对比](docs/screenshot-themes.png)
+
+</details>
+
+<details>
+<summary><b>待办 · 日历 · 节日卡片</b>（ICS 导入导出、节气与节日提醒）</summary>
+
+![待办日历](docs/screenshot-calendar.png)
+
+</details>
+
+<details>
+<summary><b>RSS 源管理</b>（自定义源 / OPML 导入导出 / 内置源启停）</summary>
+
+![RSS 源管理](docs/screenshot-sources.png)
+
+</details>
+
+<details>
+<summary><b>通道健康状态</b>（各信源成功率与延迟）</summary>
+
+![通道健康状态](docs/screenshot-health.png)
+
+</details>
+
+<details>
+<summary><b>趋势周报 · 费用统计 · 同事件去重</b></summary>
+
+![趋势周报](docs/screenshot-trends.png)
+
+</details>
+
+
 ## v1.6.2 新增
 
 节日卡片去方正：主体圆形羽化裁切破框而出、背景与主题融合、极简大字排版，右上角大号圆形关闭按钮；新增立春/春分/夏至/秋分节气，春分卡为草叶露珠主体。详见 CHANGELOG。
