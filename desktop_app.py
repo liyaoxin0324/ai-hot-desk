@@ -18,7 +18,7 @@ import tray as tray_mod
 import video_core
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 BG = "#F4F6F9"
 CARD = "#FFFFFF"
@@ -123,7 +123,8 @@ class App:
             on_show=self.show_from_tray, on_collect=self.trigger_run,
             on_report=self.trigger_report, on_quit=self.quit_app)
         if self.tray.add():
-            core.log("系统托盘已启用", "关闭窗口会最小化到托盘，右键托盘图标可退出")
+            core.log("系统托盘已启用", "左键点击图标恢复窗口，右键图标可打开菜单或退出")
+            self._tray_poll()
         else:
             core.log("系统托盘不可用", "关闭窗口将退回最小化到任务栏")
         core.init_db()
@@ -2156,12 +2157,14 @@ class App:
         else:
             self.quit_app()
 
-    def hide_to_tray(self):
-        """隐藏主窗口到系统托盘（继续在后台采集与定时推送）。"""
+    def _tray_poll(self):
+        """在 Tk 主线程消费托盘回调（原生消息线程把命令投递到队列）。"""
         try:
-            self.root.withdraw()
-            if getattr(self, "tray", None):
-                self.tray.notify("AI 热点助手", "已最小化到托盘，后台继续运行")
+            self.tray.poll()
+        except Exception:
+            pass
+        try:
+            self.root.after(120, self._tray_poll)
         except Exception:
             pass
 
@@ -2171,21 +2174,62 @@ class App:
             self.root.deiconify()
             self.root.lift()
             self.root.focus_force()
+            self.refresh_ui()
+        except Exception:
+            pass
+
+    def hide_to_tray(self):
+        """隐藏主窗口到系统托盘（继续在后台采集与定时推送）。"""
+        try:
+            self.root.withdraw()
+            if getattr(self, "tray", None):
+                self.tray.notify("AI 热点助手", "已最小化到托盘：左键点击恢复窗口，右键图标可退出")
         except Exception:
             pass
 
     def quit_app(self):
+        """真正退出软件（托盘菜单、任务栏关闭都走这里）。"""
         try:
             if getattr(self, "tray", None):
                 self.tray.remove()
         except Exception:
             pass
-        self.root.destroy()
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        # 兜底：确保进程结束（onefile 打包下后台线程可能拖住退出）
+        try:
+            import threading as _t
+            for t in list(_t.enumerate()):
+                if t is not _t.current_thread() and t.daemon:
+                    continue
+            os._exit(0)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
     if not os.path.exists(core.CONFIG_PATH):
         core.save_json(core.CONFIG_PATH, core.DEFAULT_CFG)
+    if not platform_utils.acquire_single_instance():
+        # 已有实例在跑：告知用户去点托盘图标，避免出现多个托盘图标
+        _r = tk.Tk()
+        _r.withdraw()
+        messagebox.showinfo("AI 热点助手",
+                            "软件已经在运行了。\n\n"
+                            "如果窗口不见了，请点击任务栏右下角（通知区域）的托盘图标：\n"
+                            "· 左键点击 → 恢复主窗口\n· 右键点击 → 打开菜单（可退出软件）\n\n"
+                            "如果通知区域没有图标，可右键任务栏空白处勾选「显示隐藏的图标」。")
+        try:
+            _r.destroy()
+        except Exception:
+            pass
+        sys.exit(0)
     core.init_db()
     root = tk.Tk()
     App(root)

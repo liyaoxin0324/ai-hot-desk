@@ -234,3 +234,35 @@ def open_path(path):
         return True
     except Exception:
         return False
+
+
+# ------------------------- 单实例保护 -------------------------
+
+_SINGLE_HANDLE = None
+
+
+def acquire_single_instance(name="Local\\AIHotDeskSingleInstance"):
+    """尝试获取单实例锁。返回 True 表示本进程是首个实例。
+
+    避免重复启动导致多个托盘图标、多个定时任务同时采集。
+    """
+    global _SINGLE_HANDLE
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.windll.kernel32
+        k.CreateMutexW.restype = ctypes.c_void_p
+        k.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, ctypes.c_wchar_p]
+        k.GetLastError.restype = wintypes.DWORD
+        handle = k.CreateMutexW(None, False, name)
+        if not handle:
+            return True
+        if k.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k.CloseHandle(handle)
+            return False
+        _SINGLE_HANDLE = handle  # 保持句柄，进程存活期间锁一直有效
+        return True
+    except Exception:
+        return True
