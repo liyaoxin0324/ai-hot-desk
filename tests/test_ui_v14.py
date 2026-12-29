@@ -43,7 +43,7 @@ class UiStructureTests(unittest.TestCase):
         labels = [b.cget("text") for b, _ in self.app._view_buttons]
         self.assertIn("社会热搜", labels)
         self.assertIn("关键词", labels)
-        self.assertEqual(len(labels), 6)
+        self.assertEqual(len(labels), 8)  # v1.5.2 新增收藏/未读视图
 
     def test_social_view_returns_only_social_rows(self):
         core.insert_articles([

@@ -22,6 +22,13 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import platform_utils
+try:
+    import credentials_vault as _vault
+    import llm_cost as _llm_cost
+    import search_trends as _search_trends
+    import sources_health as _sources_health
+except Exception:  # 模块缺失时降级，不影响原功能
+    _vault = _llm_cost = _search_trends = _sources_health = None
 
 
 def _app_dir():
@@ -87,6 +94,7 @@ DEFAULT_CFG = {
     "local_model": "",
     "keywords": [],                 # 关键词订阅：关注的领域/话题，命中后单独成组
     "keyword_enabled": True,
+    "theme": "light",               # light / dark 界面主题
 }
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -151,17 +159,82 @@ def save_json(path, obj):
         json.dump(obj, f, ensure_ascii=False, indent=2)
 
 
+_CFG_DECRYPT_ERROR = ""
+
+
 def get_cfg():
     cfg = dict(DEFAULT_CFG)
-    cfg.update(load_json(CONFIG_PATH, {}))
+    raw = load_json(CONFIG_PATH, {})
+    if _vault is not None:
+        try:
+            raw = _vault.decrypt_config(raw)
+        except Exception as e:
+            # 解密失败（换机器/账号）：保留密文原样，绝不覆盖；界面据此提示重填
+            global _CFG_DECRYPT_ERROR
+            _CFG_DECRYPT_ERROR = str(e)
+    cfg.update(raw)
     return cfg
 
 
 def save_cfg(updates):
     cfg = get_cfg()
     cfg.update(updates)
-    save_json(CONFIG_PATH, cfg)
+    out = cfg
+    if _vault is not None and not _CFG_DECRYPT_ERROR:
+        try:
+            out = _vault.encrypt_config(cfg)
+        except Exception:
+            out = cfg
+    save_json(CONFIG_PATH, out)
     return cfg
+
+
+def migrate_credentials():
+    """启动时把明文凭据迁移为 DPAPI 加密（Windows），带备份；失败不丢数据。"""
+    if _vault is None or not os.path.exists(CONFIG_PATH):
+        return {"status": "skipped"}
+    try:
+        return _vault.migrate_config_file(CONFIG_PATH)
+    except Exception as e:
+        log("凭据加密迁移失败", str(e)[:120])
+        return {"status": "error", "error": str(e)[:120]}
+
+
+def health_store():
+    return _sources_health.HealthStore(config_path=CONFIG_PATH) if _sources_health else None
+
+
+def user_sources_store():
+    return _sources_health.UserSourcesStore(config_path=CONFIG_PATH) if _sources_health else None
+
+
+def merged_rss_sources(include_disabled=False):
+    if _sources_health is None:
+        return load_json(SOURCES_PATH, [])
+    try:
+        return user_sources_store().merged_sources(
+            builtin_path=SOURCES_PATH, include_disabled=include_disabled)
+    except Exception as e:
+        log("自定义源读取失败，回退内置源", str(e)[:120])
+        return load_json(SOURCES_PATH, [])
+
+
+def _record_health(channel, ok, error="", duration_ms=None):
+    try:
+        hs = health_store()
+        if hs:
+            hs.record(channel, ok, error=error, duration_ms=duration_ms)
+    except Exception:
+        pass
+
+
+_LAST_KW_ALERTS = []
+
+
+def pop_keyword_alerts():
+    out = list(_LAST_KW_ALERTS)
+    _LAST_KW_ALERTS.clear()
+    return out
 
 
 def init_db():
@@ -195,6 +268,20 @@ def init_db():
             conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
         except Exception:
             pass
+    # 收藏 / 已读标记（v1.5.2）
+    for col, decl in (("favorite", "INTEGER DEFAULT 0"), ("read_at", "TEXT")):
+        try:
+            conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
+        except Exception:
+            pass
+    conn.execute("""CREATE TABLE IF NOT EXISTS learning_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        topic TEXT DEFAULT '', title TEXT DEFAULT '', url TEXT DEFAULT '',
+        summary TEXT DEFAULT '', notes TEXT DEFAULT '', steps TEXT DEFAULT '',
+        status TEXT DEFAULT '待学', created_at TEXT, updated_at TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_topic ON learning_items(topic)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_favorite ON articles(favorite)")
     conn.commit()
     conn.execute("""CREATE TABLE IF NOT EXISTS mps (
         id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2', enabled INTEGER DEFAULT 1
@@ -203,12 +290,123 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, step TEXT, detail TEXT
     )""")
     conn.commit()
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     cfg = get_cfg()
     for mp in cfg.get("mps", []):
         conn.execute("INSERT OR IGNORE INTO mps(id,name,tier) VALUES(?,?,?)",
                      (mp["id"], mp["name"], mp.get("tier", "T2")))
     conn.commit()
     conn.close()
+
+
+# ---------------- 收藏/已读/学习收藏/备份（v1.5.2） ----------------
+def set_article_flag(article_id, favorite=None, read=None):
+    """设置文章收藏/已读标记，返回 (favorite, read_at)。"""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    if favorite is not None:
+        conn.execute("UPDATE articles SET favorite=? WHERE id=?", (1 if favorite else 0, article_id))
+    if read is not None:
+        conn.execute("UPDATE articles SET read_at=? WHERE id=?",
+                     (now_cst().isoformat(timespec="seconds") if read else None, article_id))
+    conn.commit()
+    row = conn.execute("SELECT favorite, read_at FROM articles WHERE id=?", (article_id,)).fetchone()
+    conn.close()
+    return row or (0, None)
+
+
+def extract_share_url(text):
+    """从抖音等分享口令整段文本中提取第一个 http(s) 链接；无则返回空串。"""
+    m = re.search(r"https?://\S+", text or "")
+    return m.group(0).rstrip(".,;:!?") if m else ""
+
+
+def learning_list(topic=""):
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    if topic:
+        rows = conn.execute("SELECT * FROM learning_items WHERE topic=? ORDER BY updated_at DESC, id DESC",
+                            (topic,)).fetchall()
+    else:
+        rows = conn.execute("SELECT * FROM learning_items ORDER BY updated_at DESC, id DESC").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def learning_topics():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    rows = conn.execute("SELECT DISTINCT topic FROM learning_items WHERE topic!='' ORDER BY topic").fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def learning_save(item):
+    """新增或更新学习条目，返回 id。url 可为分享口令，自动提取链接。"""
+    now = now_cst().isoformat(timespec="seconds")
+    url = extract_share_url(item.get("url", "")) or (item.get("url", "") or "").strip()
+    vals = (item.get("topic", "").strip(), item.get("title", "").strip(), url,
+            item.get("summary", ""), item.get("notes", ""), item.get("steps", ""),
+            item.get("status", "待学") or "待学", now)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    if item.get("id"):
+        conn.execute("""UPDATE learning_items SET topic=?,title=?,url=?,summary=?,notes=?,steps=?,
+                        status=?,updated_at=? WHERE id=?""", vals + (item["id"],))
+        lid = item["id"]
+    else:
+        cur = conn.execute("""INSERT INTO learning_items
+            (topic,title,url,summary,notes,steps,status,updated_at,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?)""", vals + (now,))
+        lid = cur.lastrowid
+    conn.commit(); conn.close()
+    return lid
+
+
+def learning_delete(item_id):
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("DELETE FROM learning_items WHERE id=?", (item_id,))
+    conn.commit(); conn.close()
+
+
+def learning_seed_opencv():
+    """首次打开学习收藏时放一条 OpenCV 结构占位（不编造链接）。"""
+    if learning_list():
+        return False
+    learning_save({"topic": "OpenCV", "title": "第1课：Canny 边缘检测（示例占位）", "url": "",
+                   "summary": "灰度→高斯模糊→Canny 双阈值→边缘叠加。把教程视频链接粘到链接栏即可。",
+                   "notes": "", "steps": "1. pip install opencv-python\n2. 读图转灰度并模糊\n3. cv2.Canny(img, 50, 150)\n4. 改阈值对比效果",
+                   "status": "待学"})
+    return True
+
+
+def export_backup(path):
+    """导出学习收藏+收藏文章+配置（不含密钥）为 JSON 备份，返回条数。"""
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    favs = [dict(r) for r in conn.execute(
+        "SELECT id,source,title,url,published,summary FROM articles WHERE favorite=1").fetchall()]
+    conn.close()
+    cfg = {k: v for k, v in get_cfg().items()
+           if "key" not in k.lower() and "cookie" not in k.lower()}
+    data = {"app": "ai-hot-desk", "exported_at": now_cst().isoformat(timespec="seconds"),
+            "learning_items": learning_list(), "favorite_articles": favs, "config": cfg}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    return len(data["learning_items"]), len(favs)
+
+
+def import_backup(path):
+    """导入备份中的学习收藏（按标题+链接去重），返回新增条数。不覆盖现有配置/密钥。"""
+    data = load_json(path, {})
+    existing = {(i["title"], i["url"]) for i in learning_list()}
+    n = 0
+    for it in data.get("learning_items", []):
+        if (it.get("title", ""), it.get("url", "")) in existing:
+            continue
+        learning_save(it); n += 1
+    return n
 
 
 def http_get(url, headers=None, timeout=15):
@@ -448,6 +646,7 @@ def insert_articles(items):
         return 0
     conn = sqlite3.connect(DB_PATH, timeout=30)
     n = 0
+    _pending_kw = []
     now_iso = now_cst().isoformat(timespec="seconds")
     for a in items:
         try:
@@ -462,11 +661,28 @@ def insert_articles(items):
                  a.get("cover", ""), a.get("author", ""),
                  int(a.get("duration_sec", 0) or 0), int(a.get("heat", 0) or 0),
                  kw_hit, 1 if kw_hit else 0))
-            n += max(0, cur.rowcount)
+            added = max(0, cur.rowcount)
+            n += added
+            if added and kw_hit:
+                _pending_kw.append((a, kw_hit))
         except Exception:
             pass
     conn.commit()
     conn.close()
+    # 关键词即时提醒：事务提交后再落记，避免与入库连接抢写锁
+    if _pending_kw and _llm_cost is not None:
+        for a, kw_hit in _pending_kw:
+            try:
+                if _llm_cost.check_and_mark_alert(DB_PATH, a, get_keywords()):
+                    _LAST_KW_ALERTS.append(
+                        {"title": a.get("title", ""), "kw": kw_hit, "url": a.get("url", "")})
+            except Exception:
+                pass
+    if n and _search_trends is not None:
+        try:
+            _search_trends.sync_fts(DB_PATH)
+        except Exception:
+            pass
     return n
 
 
@@ -550,6 +766,16 @@ def _llm_chat(prompt, max_tokens=700, temperature=0.2, tries=3):
         try:
             with opener.open(req, timeout=timeout) as resp:
                 d = json.loads(resp.read().decode("utf-8"))
+            _record_health("llm", True)
+            if _llm_cost is not None:
+                try:
+                    u = d.get("usage") or {}
+                    _llm_cost.record_call(
+                        DB_PATH, "local" if is_local else "deepseek", model,
+                        u.get("prompt_tokens", 0) or 0, u.get("completion_tokens", 0) or 0,
+                        is_local=is_local)
+                except Exception:
+                    pass
             return (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}"
@@ -559,6 +785,7 @@ def _llm_chat(prompt, max_tokens=700, temperature=0.2, tries=3):
             last_err = f"{type(e).__name__}: {str(e)[:80]}"
         if attempt < tries - 1:
             time.sleep(2.0 * (attempt + 1))
+    _record_health("llm", False, error=last_err)
     log("模型调用失败", f"{last_err}（已重试 {tries} 次）")
     return None
 
@@ -1068,8 +1295,10 @@ def run_cycle(analyze_limit=None):
                 else:
                     log("公众号采集失败", f"{res['name']}: {res.get('err','')[:100]}")
         n_mp = insert_articles(mp_items)
+        _record_health("mp", bool(mp_items) or not mps,
+                       error="" if mp_items or not mps else "公众号均未抓取到")
 
-        sources = load_json(SOURCES_PATH, [])
+        sources = merged_rss_sources()
         log("采集 AI 资讯 RSS", f"共 {len(sources)} 个信息源")
         rss_items = []
         done_cnt = 0
@@ -1081,19 +1310,25 @@ def run_cycle(analyze_limit=None):
                 if done_cnt % 25 == 0:
                     log("RSS 采集进度", f"{done_cnt}/{len(sources)}，已获取 {len(rss_items)} 条")
         n_rss = insert_articles(rss_items)
+        _record_health("rss", bool(rss_items),
+                       error="" if rss_items else "RSS 未获取到任何条目")
         log("采集完成", f"公众号新增 {n_mp} 条，RSS 新增 {n_rss} 条",
             counters={"mp_new": n_mp, "rss_new": n_rss, "rss_scanned": done_cnt})
         n_video = 0
         if get_cfg().get("video_hot_enabled", True):
             try:
                 n_video = collect_video_hot()
+                _record_health("video", True)
             except Exception as e:
+                _record_health("video", False, error=str(e)[:150])
                 log("视频热点采集失败", str(e)[:150])
         n_social = 0
         if get_cfg().get("social_hot_enabled", True):
             try:
                 n_social = collect_social_news()
+                _record_health("social", True)
             except Exception as e:
+                _record_health("social", False, error=str(e)[:150])
                 log("社会热搜采集失败", str(e)[:150])
         if analyze_limit is None:
             analyze_limit = 120 if get_cfg().get("schedule_mode", "daily") == "daily" else 40
