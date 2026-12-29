@@ -22,9 +22,15 @@ try:
     import sources_health
 except Exception:
     search_trends = llm_cost = sources_health = None
+try:  # v1.6.0 待办/日历/节日 + 封面/分享图/反馈包（可选，缺失降级）
+    import planner_core
+    import media_tools
+    import festival_cards
+except Exception:
+    planner_core = media_tools = festival_cards = None
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.6.2"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 THEMES = {
     "light": dict(BG="#EEF2F7", CARD="#FFFFFF", BORDER="#DCE4EF", LINE="#E6EDF5",
@@ -65,10 +71,44 @@ THEMES = {
                      HEAD_BG="#E7E0F4", INPUT="#FFFFFF", TIP_BG="#FFFBEB", TIP_FG="#92400E"),
 }
 THEME_LABELS = {"light": "浅色", "dark": "深色", "spring": "春绿", "peach": "浅桃红",
-                "kraft": "牛皮纸", "mist": "雾蓝", "lavender": "薰衣草"}
+                "kraft": "牛皮纸", "mist": "雾蓝", "lavender": "薰衣草", "custom": "自定义"}
+
+
+def _hex_rgb(c):
+    c = str(c).lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _mix(c1, c2, t):
+    a, b = _hex_rgb(c1), _hex_rgb(c2)
+    return "#%02X%02X%02X" % tuple(round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def derive_custom_theme(bg, accent):
+    """v1.6.0 自定义取色：由背景+强调色派生整套色板，按背景亮度选前景保证对比。"""
+    r, g, b = _hex_rgb(bg)
+    dark = (0.299 * r + 0.587 * g + 0.114 * b) < 128
+    fg = "#F2F6FC" if dark else "#16202E"
+    card = _mix(bg, "#FFFFFF" if not dark else "#1E2A3D", 0.55)
+    return dict(BG=bg, CARD=card, BORDER=_mix(bg, fg, 0.22), LINE=_mix(bg, fg, 0.14),
+                FG=fg, MUTED=_mix(fg, bg, 0.38), ACCENT=accent,
+                ACCENT_HOVER=_mix(accent, "#000000", 0.15),
+                SOFT_BLUE=_mix(bg, accent, 0.18), SOFT_GREY=_mix(bg, fg, 0.07),
+                INK=accent, GREEN="#2E9E5B", RED="#D64545",
+                ROW_ALT=_mix(card, bg, 0.5), SEL=_mix(bg, accent, 0.28),
+                HEAD_BG=_mix(bg, fg, 0.06), INPUT=card,
+                TIP_BG="#FFF7E0" if not dark else "#2A2110",
+                TIP_FG="#7A5510" if not dark else "#FCD34D")
+
+
 try:
-    _THEME_NAME = core.get_cfg().get("theme", "light")
+    _cfg0 = core.get_cfg()
+    _custom = _cfg0.get("custom_theme") or {}
+    THEMES["custom"] = derive_custom_theme(_custom.get("bg", "#E8F0E9"),
+                                           _custom.get("accent", "#2E7D32"))
+    _THEME_NAME = _cfg0.get("theme", "light")
 except Exception:
+    THEMES["custom"] = derive_custom_theme("#E8F0E9", "#2E7D32")
     _THEME_NAME = "light"
 if _THEME_NAME not in THEMES:
     _THEME_NAME = "light"
@@ -191,8 +231,16 @@ class App:
         self._tip_after = None
         self._pbar_running = False
         self._last_log_text = ""
+        self._page = 0            # v1.6.0 列表分页（每页 100，400 条不卡）
+        self._page_total = 0
+        self._cover_imgs = {}     # 封面 PhotoImage 强引用防回收
+        self._theme_listeners = []  # v1.6.1 子窗口主题即时跟随回调
+        self._festival_imgs = {}
+        self._density = core.get_cfg().get("card_density", "comfort")
         self._build_ui()
         self._sync_view_buttons()
+        self._register_global_hotkey()
+        self.root.after(1200, self._festival_check)
         # 系统托盘（Windows 原生；macOS/Linux 需 pystray，否则自动降级）
         self.tray = tray_mod.TrayIcon(
             self.root, title=f"AI 热点助手 v{APP_VERSION}",
@@ -221,7 +269,7 @@ class App:
         threading.Timer(3.0, self._initial_cycle).start()
 
     # ---------------- UI 构建 ----------------
-    def _build_ui(self):
+    def _configure_styles(self):
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -242,14 +290,34 @@ class App:
         style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9),
                         background=HEAD_BG, foreground=MUTED, relief="flat", padding=(8, 9))
         style.map("Treeview.Heading", background=[("active", SOFT_BLUE)])
-        style.configure("TCombobox", padding=5, fieldbackground=INPUT, background=CARD, foreground=FG, bordercolor=BORDER)
-        style.configure("TEntry", fieldbackground=INPUT, foreground=FG, bordercolor=BORDER)
+        style.configure("TCombobox", padding=5, fieldbackground=INPUT, background=SOFT_GREY,
+                        foreground=FG, bordercolor=BORDER, arrowcolor=MUTED,
+                        selectbackground=SEL, selectforeground=FG)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", INPUT), ("disabled", SOFT_GREY)],
+                  background=[("readonly", SOFT_GREY), ("active", SOFT_BLUE)],
+                  foreground=[("readonly", FG), ("disabled", MUTED)])
+        style.configure("TCheckbutton", background=CARD, foreground=FG,
+                        indicatorbackground=INPUT, indicatorforeground="white",
+                        bordercolor=BORDER, focusthickness=0, padding=(6, 5))
+        style.map("TCheckbutton", background=[("active", SOFT_BLUE)],
+                  indicatorbackground=[("selected", ACCENT), ("!selected", INPUT)])
+        style.configure("TEntry", fieldbackground=INPUT, foreground=FG, bordercolor=BORDER,
+                        insertcolor=FG, selectbackground=SEL, selectforeground=FG)
         style.configure("TNotebook", background=BG)
-        style.configure("Vertical.TScrollbar", background=SOFT_GREY, troughcolor=BG, bordercolor=BORDER)
+        style.configure("Vertical.TScrollbar", background=SOFT_GREY, troughcolor=CARD,
+                        bordercolor=CARD, arrowcolor=MUTED, relief="flat")
+        style.map("Vertical.TScrollbar", background=[("active", SOFT_BLUE)])
+        style.configure("TPanedwindow", background=BG)
         style.configure("TNotebook", background=CARD, borderwidth=0)
         style.configure("TNotebook.Tab", padding=(16, 9), font=("Microsoft YaHei UI", 9))
         style.map("TNotebook.Tab", foreground=[("selected", ACCENT)])
 
+    def _build_ui(self):
+        self._configure_styles()
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.root.bind_all("<Button-4>", self._on_mousewheel)
+        self.root.bind_all("<Button-5>", self._on_mousewheel)
         # 顶部菜单
         menubar = tk.Menu(self.root)
         mfile = tk.Menu(menubar, tearoff=0)
@@ -272,7 +340,26 @@ class App:
         for _name, _label in THEME_LABELS.items():
             mtheme.add_radiobutton(label=_label, value=_name, variable=self._theme_var,
                                    command=lambda n=_name: self.set_theme(n))
-        mset.add_cascade(label="背景主题（重启生效）", menu=mtheme)
+        mset.add_cascade(label="背景主题（即时预览）", menu=mtheme)
+        mset.add_command(label="主题预览选择…", command=self.theme_dialog)
+        mset.add_command(label="自定义主题取色…", command=self.custom_theme_dialog)
+        mdensity = tk.Menu(mset, tearoff=0)
+        self._density_var = tk.StringVar(value=getattr(self, "_density", "comfort"))
+        mdensity.add_radiobutton(label="舒适", value="comfort", variable=self._density_var,
+                                 command=lambda: self.set_density("comfort"))
+        mdensity.add_radiobutton(label="紧凑", value="compact", variable=self._density_var,
+                                 command=lambda: self.set_density("compact"))
+        mset.add_cascade(label="卡片密度", menu=mdensity)
+        mtpl = tk.Menu(mset, tearoff=0)
+        self._tpl_var = tk.StringVar(value=core.get_cfg().get("report_template", "magazine"))
+        for _v, _l in (("magazine", "杂志风"), ("minimal", "极简风")):
+            mtpl.add_radiobutton(label=_l, value=_v, variable=self._tpl_var,
+                                 command=lambda v=_v: core.save_cfg({"report_template": v}))
+        mset.add_cascade(label="日报/周报模板", menu=mtpl)
+        mset.add_command(label="📅 待办 / 日历 / 节日", command=self.planner_dialog)
+        mset.add_command(label="🎉 节日卡片预览…", command=self.festival_preview_dialog)
+        mset.add_command(label="导出崩溃日志反馈包（脱敏）", command=self.export_feedback)
+        mset.add_command(label="打开数据目录", command=lambda: platform_utils.open_path(core.BASE))
         mset.add_command(label="学习收藏", command=self.learning_dialog)
         mset.add_command(label="RSS 源管理（自定义/OPML）", command=self.sources_dialog)
         mset.add_command(label="通道健康状态", command=self.health_dialog)
@@ -305,8 +392,9 @@ class App:
         ttk.Button(header, text="立即采集", style="Accent.TButton", command=self.trigger_run).pack(side="right", pady=6)
         self._theme_btn = ttk.Button(
             header, text=f"🎨 {THEME_LABELS.get(self.theme, self.theme)}",
-            command=self.toggle_theme)
+            command=self.theme_dialog)
         self._theme_btn.pack(side="right", padx=6, pady=6)
+        ttk.Button(header, text="📅 待办日历", command=self.planner_dialog).pack(side="right", padx=6, pady=6)
         ttk.Button(header, text="📚 学习收藏", command=self.learning_dialog).pack(side="right", padx=6, pady=6)
         ttk.Button(header, text="使用指南", command=self.help_dialog).pack(side="right", padx=6, pady=6)
         ttk.Button(header, text="API Key", command=self.api_dialog).pack(side="right", padx=6, pady=6)
@@ -362,7 +450,6 @@ class App:
         ttk.Button(bar1, text="源管理", command=self.sources_dialog).pack(side="left", padx=8)
         ttk.Button(bar1, text="健康", command=self.health_dialog).pack(side="left")
         ttk.Button(bar1, text="周报", command=self.trends_dialog).pack(side="left", padx=8)
-        ttk.Button(bar1, text="数据目录", command=lambda: platform_utils.open_path(core.BASE)).pack(side="right")
 
         bar2 = tk.Frame(bar_box, bg=CARD)
         bar2.pack(fill="x", padx=16, pady=(0, 12))
@@ -371,7 +458,8 @@ class App:
         views = [("精选热点", "精选热点（AI筛选）"), ("社会热搜", "社会热搜新闻"),
                  ("视频热点", "视频热点（热门视频/话题）"), ("关键词", "关键词命中"),
                  ("公众号", "仅公众号文章"), ("全部", "全部文章（最新入库）"),
-                 ("★ 收藏", "我的收藏"), ("● 未读", "未读内容")]
+                 ("★ 收藏", "我的收藏"), ("● 未读", "未读内容"),
+                 ("🕐 稍后读", "稍后读队列")]
         for text, value in views:
             b = tk.Button(bar2, text=text, bg=CARD, fg=MUTED, bd=0, relief="flat",
                           font=("Microsoft YaHei UI", 9, "bold"), padx=14, pady=6, cursor="hand2",
@@ -431,6 +519,14 @@ class App:
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
         tk.Label(lh, text="悬停看摘要　双击打开原文 / 视频", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="right")
+        # v1.6.0 分页控件（每页 100 条）
+        self._page_lbl = tk.Label(lh, text="", bg=CARD, fg=MUTED,
+                                  font=("Microsoft YaHei UI", 9))
+        ttk.Button(lh, text="下一页 ›", style="Soft.TButton",
+                   command=lambda: self._turn_page(1)).pack(side="right", padx=(6, 10))
+        self._page_lbl.pack(side="right")
+        ttk.Button(lh, text="‹ 上一页", style="Soft.TButton",
+                   command=lambda: self._turn_page(-1)).pack(side="right", padx=(10, 6))
 
         cols = ("score", "source", "title", "published")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
@@ -445,6 +541,7 @@ class App:
         for _t, _c in TYPE_COLORS.items():
             self.tree.tag_configure("type_" + _t, foreground=_c)
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
+        self._tree_sb = sb
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=(0, 14))
         sb.pack(side="right", fill="y", padx=(0, 12), pady=(0, 14))
@@ -466,6 +563,8 @@ class App:
         tk.Label(rh, text="详情", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
         self.btn_fav = ttk.Button(rh, text="☆ 收藏", style="Soft.TButton", command=self.toggle_favorite)
         self.btn_fav.pack(side="right", padx=(8, 0))
+        ttk.Button(rh, text="🕐 稍后读", style="Soft.TButton",
+                   command=self.toggle_read_later).pack(side="right", padx=(8, 0))
         ttk.Button(rh, text="复制链接", style="Soft.TButton", command=self.copy_link).pack(side="right", padx=(8, 0))
         ttk.Button(rh, text="打开原文 / 视频", style="Accent.TButton", command=self.open_url).pack(side="right")
 
@@ -490,8 +589,15 @@ class App:
         self.detail = tk.Text(right, wrap="word", bg=ROW_ALT, fg=FG, relief="flat",
                               font=("Microsoft YaHei UI", 10), padx=12, pady=10,
                               highlightbackground=BORDER, highlightthickness=1)
-        self.detail.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        self.detail.pack(fill="both", expand=True, padx=16, pady=(6, 8))
         self.detail.configure(state="disabled")
+        prog_row = tk.Frame(right, bg=CARD)
+        prog_row.pack(fill="x", padx=16, pady=(0, 14))
+        tk.Label(prog_row, text="阅读进度", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left")
+        self._progress = ttk.Scale(prog_row, from_=0, to=100, orient="horizontal",
+                                   command=self._set_progress)
+        self._progress.pack(side="left", fill="x", expand=True, padx=10)
 
     # ---------------- 后台调度 ----------------
     def _compute_next_run_ts(self):
@@ -649,6 +755,9 @@ class App:
         elif mode.startswith("未读"):
             where = "WHERE read_at IS NULL"
             params = ()
+        elif mode.startswith("稍后读"):
+            where = "WHERE coalesce(read_later,0)=1"
+            params = ()
         elif mode.startswith("关键词"):
             where = "WHERE kw_hit IS NOT NULL AND kw_hit!=''"
             params = ()
@@ -682,10 +791,22 @@ class App:
             else:
                 k = kw.lower()
                 rows = [r for r in rows if k in f"{r[3]}\n{r[2]}\n{r[6] or ''}".lower()]
-        return rows[:400]
+        # v1.6.0 来源质量降权：按评分排序时乘来源权重（样本不足不降权）
+        if self.v_sort.get() == "按评分优先":
+            try:
+                weights = {q["source"]: q["weight"] for q in core.source_quality()}
+                rows.sort(key=lambda r: -((r[1] or 0) * weights.get(r[2], 1.0)))
+            except Exception:
+                pass
+        rows = rows[:400]
+        self._page_total = len(rows)
+        page = max(0, min(getattr(self, "_page", 0), max(0, (len(rows) - 1) // 100)))
+        self._page = page
+        return rows[page * 100:(page + 1) * 100]
 
     def set_view(self, value):
         """切换顶部视图（分段控件）。"""
+        self._page = 0
         self.v_filter.set(value)
         self._sync_view_buttons()
         self.refresh_articles(force=True)
@@ -756,7 +877,11 @@ class App:
         self.art_map = {r[0]: r for r in rows}
         existing = set(self.tree.get_children())
         want = {r[0] for r in rows}
-        self.lbl_count.configure(text=f"显示 {len(rows)} 条")
+        total = getattr(self, "_page_total", len(rows))
+        self.lbl_count.configure(text=f"共 {total} 条")
+        if hasattr(self, "_page_lbl"):
+            pages = max(1, (total + 99) // 100)
+            self._page_lbl.configure(text=f"第 {self._page + 1}/{pages} 页")
         try:
             if rows:
                 self.lbl_empty.place_forget()
@@ -788,9 +913,15 @@ class App:
                 self.tree.selection_set(rows[0][0])
                 self.on_select()
         if getattr(self, "v_card", None) is not None and self.v_card.get():
+            if getattr(self, "_tree_sb", None) is not None:
+                self._tree_sb.pack_forget()  # 卡片模式隐藏列表滚动条，免右侧白条
             self._render_cards(rows)
-        elif getattr(self, "_card_frame", None) is not None:
-            self._card_frame.place_forget()
+        else:
+            if getattr(self, "_card_frame", None) is not None:
+                self._card_frame.place_forget()
+                self._card_sig = None
+            if getattr(self, "_tree_sb", None) is not None and not self._tree_sb.winfo_ismapped():
+                self._tree_sb.pack(side="right", fill="y", padx=(0, 12), pady=(0, 14))
 
     def on_select(self, _event=None):
         sel = self.tree.selection()
@@ -875,52 +1006,790 @@ class App:
 
     # ---------------- v1.5.3：卡片视图/源管理/健康/周报 ----------------
     def _render_cards(self, rows):
+        # 签名未变不重绘：refresh_ui 每 2 秒调用，旧版全量销毁重建导致右侧白条闪烁
+        sig = (self.theme, getattr(self, "_density", "comfort"),
+               tuple((r[0], r[1], r[3], r[11] if len(r) > 11 else 0)
+                     for r in rows[:60]))
+        if getattr(self, "_card_sig", None) == sig and getattr(self, "_card_frame", None) is not None:
+            self._card_frame.place(x=8, y=52, relwidth=0.985, relheight=0.92)
+            self._card_frame.lift()
+            return
+        self._card_sig = sig
         if getattr(self, "_card_frame", None) is None:
             fr = tk.Frame(self._left_panel, bg=CARD)
-            cv = tk.Canvas(fr, bg=CARD, highlightthickness=0)
+            cv = tk.Canvas(fr, bg=CARD, highlightthickness=0, bd=0)
             sb = ttk.Scrollbar(fr, orient="vertical", command=cv.yview)
             inner = tk.Frame(cv, bg=CARD)
             inner.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
-            cv.create_window((0, 0), window=inner, anchor="nw")
+            win_id = cv.create_window((0, 0), window=inner, anchor="nw")
+            # inner 宽度跟随画布，避免右侧露出未填充白条
+            def _sync_inner_width(e, _cv=cv, _id=win_id):
+                if abs(_cv.itemcget(_id, "width") and int(float(_cv.itemcget(_id, "width"))) - e.width) > 2:
+                    _cv.itemconfigure(_id, width=e.width)
+            cv.bind("<Configure>", _sync_inner_width)
             cv.configure(yscrollcommand=sb.set)
             cv.pack(side="left", fill="both", expand=True)
             sb.pack(side="right", fill="y")
-            self._card_frame, self._card_inner = fr, inner
+            self._card_frame, self._card_inner, self._card_canvas = fr, inner, cv
         for w in self._card_inner.winfo_children():
             w.destroy()
         self._card_frame.place(x=8, y=52, relwidth=0.985, relheight=0.92)
         self._card_frame.lift()
+        compact = getattr(self, "_density", "comfort") == "compact"
+        head_h = 40 if compact else 64
         for i, r in enumerate(rows[:60]):
             card = tk.Frame(self._card_inner, bg=CARD, highlightbackground=BORDER,
                             highlightthickness=1, cursor="hand2")
-            card.grid(row=i // 2, column=i % 2, sticky="nsew", padx=6, pady=6)
-            self._card_inner.columnconfigure(i % 2, weight=1)
+            card.grid(row=i // 2, column=i % 2, sticky="nsew",
+                      padx=4 if compact else 6, pady=4 if compact else 6)
+            self._card_inner.columnconfigure(i % 2, weight=1, uniform="cards")
             color = TYPE_COLORS.get(r[8], ACCENT)
-            head = tk.Canvas(card, height=54, bg=color, highlightthickness=0)
+            head = tk.Canvas(card, height=head_h, bg=color, highlightthickness=0)
             head.pack(fill="x")
-            head.create_text(14, 27, text=(r[2] or "热点")[:12], anchor="w",
+            head.create_text(14, head_h // 2 - 8, text=(r[2] or "热点")[:12], anchor="w",
                              fill="white", font=("Microsoft YaHei UI", 11, "bold"))
-            head.create_text(14, 44, text=("有封面" if len(r) > 13 and r[13] else TYPE_LABELS.get(r[8], "资讯")),
+            head.create_text(14, head_h - 12,
+                             text=TYPE_LABELS.get(r[8], "资讯"),
                              anchor="w", fill="white", font=("Microsoft YaHei UI", 8))
+            if len(r) > 13 and r[13] and i < 24:
+                self._load_cover_async(head, r[13], head_h,
+                                       (r[2] or "热点")[:12],
+                                       TYPE_LABELS.get(r[8], "资讯"))
             tk.Label(card, text=r[3], bg=CARD, fg=FG, wraplength=300, justify="left",
-                     font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=12, pady=(8, 2))
+                     font=("Microsoft YaHei UI", 9 if compact else 10, "bold")).pack(
+                         anchor="w", padx=12, pady=(5 if compact else 8, 2))
             tk.Label(card, text=f"{r[1]:.1f} 分 · {core.fmt_pub_display(r[4])}", bg=CARD, fg=MUTED,
-                     font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=12, pady=(0, 10))
+                     font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=12,
+                                                         pady=(0, 6 if compact else 10))
             def _pick(_e=None, rid=r[0]):
                 if rid in self.art_map:
-                    self.tree.selection_set(rid)
+                    self.cur_row = self.art_map[rid]
+                    try:
+                        self.tree.selection_set(rid)
+                    except Exception:
+                        pass
                     self.on_select()
-            for w in (card, head):
+            def _open(_e=None, rid=r[0]):
+                _pick()
+                self.open_url()
+                return "break"
+            # 绑到卡片全部子控件：旧版只绑 card/head，标题/元信息 Label 覆盖区域双击被吞
+            stack = [card]
+            while stack:
+                w = stack.pop()
                 w.bind("<Button-1>", _pick)
-                w.bind("<Double-1>", lambda e: self.open_url())
+                w.bind("<Double-1>", _open)
+                stack.extend(w.winfo_children())
+
+    def _load_cover_async(self, head, cover_url, head_h, source="", kind=""):
+        """v1.6.0 真实封面：后台下载缓存+Pillow 缩略图，失败保留色块占位，不阻塞 UI。"""
+        if media_tools is None:
+            return
+        cached = self._cover_imgs.get(cover_url)
+        if cached is not None:  # 已加载封面同步绘制，卡片重建不闪烁
+            head.create_image(0, 0, image=cached, anchor="nw")
+            head.create_rectangle(0, head_h - 24, 360, head_h,
+                                  fill="#000000", stipple="gray50", outline="")
+            head.create_text(14, head_h - 12, text=f"{source} · {kind}", anchor="w",
+                             fill="white", font=("Microsoft YaHei UI", 9, "bold"))
+            return
+        cache_dir = os.path.join(core.DATA_DIR, "covers")
+        def work():
+            try:
+                path = media_tools.download_cover(cover_url, cache_dir)
+                if not path:
+                    return
+                img = media_tools.load_cover_thumbnail(path, 360, head_h)
+                if img is None:
+                    return
+                def show():
+                    try:
+                        from PIL import ImageTk
+                        photo = ImageTk.PhotoImage(img)
+                        self._cover_imgs[cover_url] = photo
+                        if head.winfo_exists():
+                            head.create_image(0, 0, image=photo, anchor="nw")
+                            head.create_rectangle(0, head_h - 24, 360, head_h,
+                                                  fill="#000000", stipple="gray50", outline="")
+                            head.create_text(14, head_h - 12, text=f"{source} · {kind}",
+                                             anchor="w", fill="white",
+                                             font=("Microsoft YaHei UI", 9, "bold"))
+                    except Exception:
+                        pass
+                self.root.after(0, show)
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _planner(self):
+        if planner_core is None:
+            return None
+        return planner_core.Planner(os.path.join(core.DATA_DIR, "planner.db"))
+
+    def article_to_todo(self):
+        r, store = self.cur_row, self._planner()
+        if not r or store is None:
+            return
+        today = core.now_cst().strftime("%Y-%m-%d")
+        store.add_todo(f"阅读：{r[3]}", due_date=today, priority="中",
+                       source_link=r[5] or "")
+        messagebox.showinfo("今日待办", "已加入今日待办，点顶部「📅 待办日历」查看。")
+
+    def _festival_check(self):
+        """v1.6.0 节日弹窗：当天节日弹一次（可关），临近 3 天节日状态条提醒。"""
+        if planner_core is None or not core.get_cfg().get("festival_popup", True):
+            return
+        try:
+            today = core.now_cst().date()
+            todays = planner_core.holidays_on(today)
+            shown = core.get_cfg().get("festival_shown", "")
+            if todays and shown != today.isoformat():
+                core.save_cfg({"festival_shown": today.isoformat()})
+                name = todays[0].get("name", "节日") if isinstance(todays[0], dict) else str(todays[0])
+                self.show_festival_card(name, today.isoformat())
+                return
+            upcoming = planner_core.upcoming_holidays(3)
+            if upcoming:
+                first = upcoming[0]
+                name = first.get("name", "") if isinstance(first, dict) else str(first)
+                self.lbl_running_hint.configure(text=f"🎉 临近节日：{name}", fg=ACCENT)
+        except Exception:
+            pass
+
+
+    # ---------------- v1.6.2 节日卡片（破框主体 + 主题融合 + 大关闭钮） ----------------
+    def show_festival_card(self, name, date_str="", preview=False):
+        """节日卡片 v1.6.2：去方正——主体圆形羽化裁切、右上溢出破框，
+        背景与当前主题渐变融合；极简构图只留主体 + 节日大字 + 关闭钮，
+        右上角大号圆形关闭按钮高对比一眼可见。图片失败/无 Pillow 降级
+        主题渐变圆 + 主体字形；特效可关，当天只弹一次在 _festival_check。"""
+        import math as _math
+        import random as _random
+        meta = festival_cards.card_for(name) if festival_cards else {
+            "name": name, "effect": "sparkle", "colors": (ACCENT, "#F59E0B"),
+            "image": "", "author": "", "license": "", "slug": "festival",
+            "subject": "🎉", "focus": (0.5, 0.5)}
+        greet = planner_core.festival_greeting(name) if planner_core else f"{name}快乐！"
+        off_note = ""
+        if planner_core and date_str:
+            try:
+                from datetime import date as _d
+                for e in planner_core.holidays_on(_d.fromisoformat(date_str)):
+                    if e.get("kind") == "off":
+                        off_note = "今天放假，好好休息"
+                    elif e.get("kind") == "workday":
+                        off_note = "今天调休上班，辛苦了"
+            except Exception:
+                pass
+        _s = getattr(self, "ui_scale", 1.0)
+        W, H = int(560 * _s), int(620 * _s)
+        win = tk.Toplevel(self.root)
+        win.title(f"{name}" + ("（预览）" if preview else ""))
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        cv = tk.Canvas(win, width=W, height=H, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
+        state = {"img": None, "img2": None, "fx": bool(core.get_cfg().get("festival_fx", True)),
+                 "parts": [], "alive": True, "hover_close": False}
+        # 主体圆：右上溢出窗口边缘（破框），卫星小圆左下交叠
+        CX, CY, R = int(W * 0.70), int(205 * _s), int(185 * _s)
+        SX, SY, SR = int(W * 0.34), int(360 * _s), int(58 * _s)
+        CLOSE_C = (W - int(44 * _s), int(44 * _s))
+        CLOSE_R = int(25 * _s)
+
+        def pal():
+            return THEMES.get(self.theme, THEMES["light"])
+
+        def pill(x, y, text, tag, fill, fg):
+            fnt = ("Microsoft YaHei UI", max(9, int(10 * _s)))
+            tw = int(16 * _s) + len(text) * int(13 * _s)
+            r = int(15 * _s)
+            cv.create_oval(x, y - r, x + 2 * r, y + r, fill=fill, outline="", tags=tag)
+            cv.create_oval(x + tw - 2 * r, y - r, x + tw, y + r, fill=fill,
+                           outline="", tags=tag)
+            cv.create_rectangle(x + r, y - r, x + tw - r, y + r, fill=fill,
+                                outline="", tags=tag)
+            cv.create_text(x + tw / 2, y, text=text, fill=fg, font=fnt, tags=tag)
+            return tw
+
+        def draw():
+            if not state["alive"] or not win.winfo_exists():
+                return
+            p = pal()
+            cv.configure(bg=p["BG"])
+            cv.delete("scene")
+            # 背景：主题 BG -> CARD 纵向渐变 + 柔和色晕（与主题融合，无硬边框）
+            for i in range(40):
+                cv.create_rectangle(0, H * i / 40, W, H * (i + 1) / 40 + 1,
+                                    fill=_mix(p["BG"], p["CARD"], i / 39),
+                                    outline="", tags="scene")
+            halo = _mix(p["BG"], meta["colors"][1], 0.15)
+            cv.create_oval(CX - R - 46 * _s, CY - R - 46 * _s,
+                           CX + R + 46 * _s, CY + R + 46 * _s,
+                           fill=halo, outline="", tags="scene")
+            cv.create_oval(-90 * _s, H - 210 * _s, 190 * _s, H + 70 * _s,
+                           fill=_mix(p["BG"], p["ACCENT"], 0.16),
+                           outline="", tags="scene")
+            # 破框装饰环：断开的弧 + 点阵，环绕主体圆并伸出画面
+            for start, extent, col, wd in ((18, 118, meta["colors"][1], 5),
+                                           (196, 74, p["ACCENT"], 3)):
+                rr = R + int(16 * _s)
+                cv.create_arc(CX - rr, CY - rr, CX + rr, CY + rr, start=start,
+                              extent=extent, style="arc", outline=col,
+                              width=max(2, int(wd * _s)), tags="scene")
+            for k in range(9):
+                a = _math.radians(150 + k * 13)
+                rr = R + int(34 * _s)
+                x, y = CX + rr * _math.cos(a), CY - rr * _math.sin(a)
+                r = (5 - k * 0.35) * _s
+                cv.create_oval(x - r, y - r, x + r, y + r,
+                               fill=meta["colors"][1], outline="", tags="scene")
+            # 主体阴影 + 圆形羽化图（或渐变降级圆）
+            cv.create_oval(CX - R + 10 * _s, CY - R + 16 * _s,
+                           CX + R + 10 * _s, CY + R + 16 * _s,
+                           fill=_mix(p["BG"], "#000000", 0.18), outline="",
+                           tags="scene")
+            if state["img"] is not None:
+                cv.create_image(CX, CY, image=state["img"], tags="scene")
+            else:
+                for i in range(24):
+                    rr = R * (1 - i / 24)
+                    cv.create_oval(CX - rr, CY - rr, CX + rr, CY + rr,
+                                   fill=_mix(meta["colors"][0], meta["colors"][1], i / 23),
+                                   outline="", tags="scene")
+                cv.create_text(CX - int(30 * _s), CY, text=meta.get("subject", "🎉"),
+                               font=("Microsoft YaHei UI", int(92 * _s)), tags="scene")
+            # 卫星小圆（同图放大裁切/主题色）压在主体左下，强化破框层次
+            cv.create_oval(SX - SR + 6 * _s, SY - SR + 9 * _s,
+                           SX + SR + 6 * _s, SY + SR + 9 * _s,
+                           fill=_mix(p["BG"], "#000000", 0.15), outline="",
+                           tags="scene")
+            if state["img2"] is not None:
+                cv.create_image(SX, SY, image=state["img2"], tags="scene")
+            else:
+                cv.create_oval(SX - SR, SY - SR, SX + SR, SY + SR,
+                               fill=_mix(p["CARD"], meta["colors"][1], 0.45),
+                               outline="", tags="scene")
+                cv.create_text(SX, SY, text=meta.get("subject", "🎉"),
+                               font=("Microsoft YaHei UI", int(34 * _s)), tags="scene")
+            cv.create_arc(SX - SR - 8 * _s, SY - SR - 8 * _s,
+                          SX + SR + 8 * _s, SY + SR + 8 * _s, start=40, extent=200,
+                          style="arc", outline=meta["colors"][1],
+                          width=max(2, int(3 * _s)), tags="scene")
+            # 极简文字：节日大字 + 日期/祝福小字 + 署名
+            tx = int(46 * _s)
+            cv.create_text(tx, int(452 * _s), anchor="w", text=name, fill=p["FG"],
+                           font=("Microsoft YaHei UI", int(46 * _s), "bold"),
+                           tags="scene")
+            cv.create_line(tx + 2, int(492 * _s), tx + int(74 * _s), int(492 * _s),
+                           fill=meta["colors"][1], width=max(3, int(5 * _s)),
+                           tags="scene")
+            sub = " · ".join(x for x in (date_str, off_note) if x)
+            if sub:
+                cv.create_text(tx, int(516 * _s), anchor="w", text=sub,
+                               fill=p["MUTED"],
+                               font=("Microsoft YaHei UI", int(10 * _s)), tags="scene")
+            cv.create_text(tx, int(534 * _s), anchor="w", text=greet, fill=p["FG"],
+                           width=int(W - 92 * _s),
+                           font=("Microsoft YaHei UI", int(12 * _s)), tags="scene")
+            attr = festival_cards.attribution(meta) if festival_cards else ""
+            if attr:
+                cv.create_text(tx, H - int(16 * _s), anchor="w", text=attr,
+                               fill=p["MUTED"],
+                               font=("Microsoft YaHei UI", 7), tags="scene")
+            # 底部小药丸：特效开关 / 不再弹出（预览时只留特效）
+            bx = tx
+            bx += pill(bx, H - int(44 * _s),
+                       "特效：开" if state["fx"] else "特效：关", "fxpill",
+                       _mix(p["CARD"], p["ACCENT"], 0.16), p["FG"]) + int(12 * _s)
+            if not preview:
+                pill(bx, H - int(44 * _s), "不再弹出", "nopill",
+                     _mix(p["CARD"], p["FG"], 0.10), p["MUTED"])
+            cv.tag_raise("fx")
+            draw_close()
+
+        def draw_close():
+            cv.delete("close")
+            p = pal()
+            cx, cy = CLOSE_C
+            r = CLOSE_R + (int(3 * _s) if state["hover_close"] else 0)
+            # 白色描边光晕 + 高对比红底 + 粗白 ×，任何主题/图片上都醒目
+            cv.create_oval(cx - r - 4 * _s, cy - r - 4 * _s,
+                           cx + r + 4 * _s, cy + r + 4 * _s,
+                           fill="#FFFFFF", outline="", tags="close")
+            cv.create_oval(cx - r, cy - r, cx + r, cy + r,
+                           fill="#D92D20" if not state["hover_close"] else "#B42318",
+                           outline="", tags="close")
+            d = int(r * 0.42)
+            for x1, y1, x2, y2 in ((cx - d, cy - d, cx + d, cy + d),
+                                   (cx - d, cy + d, cx + d, cy - d)):
+                cv.create_line(x1, y1, x2, y2, fill="#FFFFFF",
+                               width=max(3, int(4 * _s)), capstyle="round",
+                               tags="close")
+            cv.tag_raise("close")
+
+        def _circle_photo(path, diam, zoom=1.0):
+            from PIL import Image, ImageDraw, ImageFilter, ImageTk
+            im = Image.open(path).convert("RGB")
+            fx, fy = meta.get("focus", (0.5, 0.5))
+            side = int(min(im.width, im.height) / zoom)
+            cxp, cyp = int(im.width * fx), int(im.height * fy)
+            x0 = max(0, min(im.width - side, cxp - side // 2))
+            y0 = max(0, min(im.height - side, cyp - side // 2))
+            im = im.crop((x0, y0, x0 + side, y0 + side)).resize(
+                (diam, diam), Image.LANCZOS)
+            mask = Image.new("L", (diam, diam), 0)
+            ImageDraw.Draw(mask).ellipse((2, 2, diam - 3, diam - 3), fill=255)
+            mask = mask.filter(ImageFilter.GaussianBlur(max(2, diam // 60)))
+            out = Image.new("RGBA", (diam, diam), (0, 0, 0, 0))
+            out.paste(im, (0, 0))
+            out.putalpha(mask)
+            return ImageTk.PhotoImage(out)
+
+        def apply_image(path):
+            try:
+                state["img"] = _circle_photo(path, R * 2)
+                state["img2"] = _circle_photo(path, SR * 2, zoom=1.9)
+                self._festival_imgs[meta["slug"]] = (state["img"], state["img2"])
+                draw()
+            except Exception:
+                pass
+
+        draw()
+        _cache = os.path.join(core.DATA_DIR, "festival")
+        _cached = (festival_cards.cache_path(meta, _cache)
+                   if festival_cards and meta.get("image") else "")
+        if _cached and os.path.isfile(_cached):
+            apply_image(_cached)
+        elif festival_cards and meta.get("image"):
+            _done = {}
+            def load_img():
+                _done["path"] = festival_cards.ensure_image(name, _cache)
+            threading.Thread(target=load_img, daemon=True).start()
+            def _poll_img(n=0):
+                if not state["alive"] or not win.winfo_exists():
+                    return
+                if "path" in _done:
+                    if _done["path"]:
+                        apply_image(_done["path"])
+                elif n < 60:
+                    win.after(300, lambda: _poll_img(n + 1))
+            win.after(300, _poll_img)
+        # 粒子特效：全画布轻量漂浮，与破框主体融合，约 6 秒后停
+        fx_colors = {"fireworks": ["#F59E0B", "#F87171", "#60A5FA"],
+                     "snow": ["#FFFFFF", "#BAE6FD"], "petals": ["#F9A8D4", "#FDE68A"],
+                     "lanterns": ["#FBBF24", "#F87171"], "stars": ["#FDE68A", "#FFFFFF"],
+                     "leaves": ["#4ADE80", "#FDE68A"], "dew": ["#7DD3FC", "#A7F3D0"],
+                     "sparkle": ["#FDE68A", "#FFFFFF"]}
+        palette = fx_colors.get(meta["effect"], fx_colors["sparkle"])
+        glyph = {"snow": "❄", "petals": "🌸", "lanterns": "🏮",
+                 "leaves": "🍃", "stars": "✦", "dew": "💧"}.get(meta["effect"], "✦")
+        for _ in range(22):
+            state["parts"].append({
+                "x": _random.uniform(6, W - 6), "y": _random.uniform(-H, H),
+                "v": _random.uniform(0.5, 1.5) * _s, "ph": _random.uniform(0, 6.28),
+                "c": _random.choice(palette), "r": _random.uniform(1.6, 3.2) * _s})
+        ticks = {"n": 0}
+        def animate():
+            if not state["alive"] or not win.winfo_exists():
+                return
+            cv.delete("fx")
+            if state["fx"] and ticks["n"] < 180:
+                for pt in state["parts"]:
+                    pt["y"] += pt["v"]; pt["ph"] += 0.08
+                    x = pt["x"] + 6 * _s * _math.sin(pt["ph"])
+                    if pt["y"] > H + 8:
+                        pt["y"] = -8; pt["x"] = _random.uniform(6, W - 6)
+                    if meta["effect"] in ("snow", "petals", "lanterns", "leaves", "dew"):
+                        cv.create_text(x, pt["y"], text=glyph, fill=pt["c"],
+                                       font=("Microsoft YaHei UI", int(10 * _s)),
+                                       tags="fx")
+                    else:
+                        r = pt["r"]
+                        cv.create_oval(x - r, pt["y"] - r, x + r, pt["y"] + r,
+                                       fill=pt["c"], outline="", tags="fx")
+                ticks["n"] += 1
+                cv.tag_raise("close")
+                win.after(33, animate)
+        animate()
+
+        def _close():
+            state["alive"] = False
+            if _on_theme in self._theme_listeners:
+                self._theme_listeners.remove(_on_theme)
+            win.destroy()
+
+        def _on_theme():
+            if state["alive"] and win.winfo_exists():
+                draw()
+        self._theme_listeners.append(_on_theme)
+
+        def _hit(x, y):
+            cx, cy = CLOSE_C
+            return (x - cx) ** 2 + (y - cy) ** 2 <= (CLOSE_R + 8 * _s) ** 2
+
+        def on_click(e):
+            if _hit(e.x, e.y):
+                _close()
+                return
+            for tag in cv.gettags(cv.find_closest(e.x, e.y)[0]):
+                if tag == "fxpill":
+                    state["fx"] = not state["fx"]
+                    core.save_cfg({"festival_fx": state["fx"]})
+                    ticks["n"] = 0
+                    draw()
+                    if state["fx"]:
+                        animate()
+                    else:
+                        cv.delete("fx")
+                    return
+                if tag == "nopill":
+                    core.save_cfg({"festival_popup": False})
+                    _close()
+                    return
+
+        def on_motion(e):
+            hov = _hit(e.x, e.y)
+            cv.configure(cursor="hand2" if hov else "")
+            if hov != state["hover_close"]:
+                state["hover_close"] = hov
+                draw_close()
+        cv.bind("<Button-1>", on_click)
+        cv.bind("<Motion>", on_motion)
+        win.bind("<Escape>", lambda e: _close())
+        win.protocol("WM_DELETE_WINDOW", _close)
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - W) // 2
+        y = max(30, (win.winfo_screenheight() - H) // 3)
+        win.geometry(f"{W}x{H}+{x}+{y}")
+        return win
+
+
+    def festival_preview_dialog(self):
+        """节日卡片预览：逐个节日点开看图片+特效，方便实验。"""
+        win = tk.Toplevel(self.root)
+        win.title("🎉 节日卡片预览")
+        win.configure(bg=BG)
+        tk.Label(win, text="点节日名预览卡片弹窗（图片首次需联网下载缓存，之后离线可用）",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(
+                     anchor="w", padx=18, pady=(14, 8))
+        grid = tk.Frame(win, bg=BG)
+        grid.pack(fill="both", expand=True, padx=18, pady=(0, 16))
+        names = festival_cards.PREVIEW_FESTIVALS if festival_cards else []
+        for i, nm in enumerate(names):
+            meta = festival_cards.card_for(nm)
+            fr = tk.Frame(grid, bg=CARD, highlightbackground=BORDER,
+                          highlightthickness=1, cursor="hand2")
+            fr.grid(row=i // 5, column=i % 5, sticky="nsew", padx=5, pady=5)
+            grid.columnconfigure(i % 5, weight=1)
+            tk.Frame(fr, bg=meta["colors"][0], height=14).pack(fill="x", padx=8, pady=(8, 4))
+            tk.Label(fr, text=nm, bg=CARD, fg=FG,
+                     font=("Microsoft YaHei UI", 10, "bold")).pack(pady=(2, 8))
+            for w in [fr] + list(fr.winfo_children()):
+                w.bind("<Button-1>", lambda e, n=nm: self.show_festival_card(n, preview=True))
+        return win
+
+    def export_feedback(self):
+        """v1.6.0 崩溃日志反馈包（脱敏 zip）。"""
+        if media_tools is None:
+            messagebox.showinfo("反馈包", "media_tools 模块不可用")
+            return
+        from tkinter import filedialog
+        path = filedialog.asksaveasfilename(
+            title="导出反馈包", defaultextension=".zip",
+            initialfile=f"ai-hot-desk-feedback-{core.now_cst():%Y%m%d}.zip",
+            filetypes=[("ZIP", "*.zip")])
+        if not path:
+            return
+        try:
+            media_tools.export_feedback_bundle(
+                path, [core.LOG_PATH], core.get_cfg(), APP_VERSION)
+            messagebox.showinfo("反馈包", f"已导出（配置已脱敏）：\n{path}")
+        except Exception as e:
+            messagebox.showerror("反馈包", str(e))
+
+    def planner_dialog(self):
+        """v1.6.0 待办（日/周/本月）+ 月历 + 今日日程 + 节日 + ICS 同步。"""
+        store = self._planner()
+        if store is None:
+            messagebox.showinfo("待办日历", "planner_core 模块不可用")
+            return
+        import calendar as _cal
+        from datetime import date as _date, timedelta as _td
+        win = tk.Toplevel(self.root)
+        win.title("📅 待办 / 日历 / 节日")
+        win.configure(bg=BG)
+        _s = getattr(self, "ui_scale", 1.0)
+        win.geometry(f"{int(1060*_s)}x{int(720*_s)}")
+        state = {"scope": "day", "ym": [core.now_cst().year, core.now_cst().month],
+                 "sel_day": core.now_cst().strftime("%Y-%m-%d")}
+        head = tk.Frame(win, bg=BG)
+        head.pack(fill="x", padx=16, pady=(14, 10))
+        _ht = tk.Frame(head, bg=BG); _ht.pack(side="left", padx=(0, 14))
+        tk.Label(_ht, text="📅 待办 / 日历", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
+        tk.Label(_ht, text="待办 · 日程 · 节日，与当前主题同步",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(anchor="w")
+        scope_btns = {}
+        for label, scope in (("每日待办", "day"), ("本周待办", "week"), ("本月待办", "month")):
+            b = ttk.Button(head, text=label,
+                           command=lambda s=scope: (state.update(scope=s), reload_todos()))
+            b.pack(side="left", padx=3, pady=8)
+            scope_btns[scope] = b
+        ttk.Button(head, text="🎉 节日卡片", style="Soft.TButton",
+                   command=self.festival_preview_dialog).pack(side="right", padx=4, pady=8)
+        ttk.Button(head, text="导入 ICS", style="Soft.TButton",
+                   command=lambda: ics(False)).pack(side="right", padx=4, pady=8)
+        ttk.Button(head, text="导出 ICS", style="Soft.TButton",
+                   command=lambda: ics(True)).pack(side="right", padx=4, pady=8)
+        ttk.Button(head, text="待办汇总 HTML", style="Soft.TButton",
+                   command=lambda: todo_html()).pack(side="right", padx=4, pady=8)
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=(0, 14))
+        left = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        left.pack(side="left", fill="both", expand=True)
+        right = tk.Frame(body, bg=CARD, highlightbackground=BORDER, highlightthickness=1,
+                         width=int(400*_s))
+        right.pack(side="right", fill="y", padx=(12, 0))
+        right.pack_propagate(False)
+        todo_head = tk.Frame(left, bg=CARD)
+        todo_head.pack(fill="x", padx=14, pady=(12, 2))
+        todo_title = tk.Label(todo_head, text="每日待办", bg=CARD, fg=FG,
+                              font=("Microsoft YaHei UI", 11, "bold"))
+        todo_title.pack(side="left")
+        todo_count = tk.Label(todo_head, text="", bg=SOFT_BLUE, fg=ACCENT,
+                              font=("Microsoft YaHei UI", 8, "bold"), padx=8, pady=2)
+        todo_count.pack(side="left", padx=8)
+        lb_wrap = tk.Frame(left, bg=CARD)
+        lb_wrap.pack(fill="both", expand=True, padx=(12, 6), pady=(6, 12))
+        lb = tk.Listbox(lb_wrap, bg=CARD, fg=FG, font=("Microsoft YaHei UI", 10),
+                        selectbackground=SEL, selectforeground=FG, relief="flat",
+                        highlightthickness=0, activestyle="none", bd=0)
+        lb_sb = ttk.Scrollbar(lb_wrap, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=lb_sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        lb_sb.pack(side="right", fill="y")
+        todos = {"rows": []}
+        def reload_todos():
+            lb.delete(0, "end")
+            today = core.now_cst().date()
+            if state["scope"] == "day":
+                rows = store.todos_on(today.isoformat())
+                title = f"每日待办 · {today}"
+            elif state["scope"] == "week":
+                rows = store.todos_in_week(today)
+                title = "本周待办"
+            else:
+                rows = store.todos_in_month(today.year, today.month)
+                title = "本月待办"
+            overdue = {t["id"] for t in store.overdue_todos()}
+            todos["rows"] = rows
+            win.title(f"📅 {title}")
+            todo_title.configure(text=title)
+            _done = sum(1 for t in rows if t.get("done"))
+            todo_count.configure(text=f"{_done}/{len(rows)} 已完成")
+            for _sc, _b in scope_btns.items():
+                _b.configure(style="Accent.TButton" if _sc == state["scope"] else "TButton")
+            for _i, t in enumerate(rows):
+                mark = "☑" if t.get("done") else "☐"
+                late = " ⚠逾期" if t["id"] in overdue and not t.get("done") else ""
+                lb.insert("end", f"{mark} [{t.get('priority','中')}] {t['title']}"
+                                 f"  截止 {t.get('due_date') or '-'}{late}")
+                lb.itemconfig(_i, background=ROW_ALT if _i % 2 else CARD,
+                              foreground=MUTED if t.get("done") else FG)
+            if not rows:
+                lb.insert("end", "（暂无待办，在右侧添加）")
+        # 右侧：月历 + 今日日程 + 添加表单
+        cal_head = tk.Frame(right, bg=CARD)
+        cal_head.pack(fill="x", padx=14, pady=(12, 4))
+        cal_title = tk.Label(cal_head, text="", bg=CARD, fg=FG,
+                             font=("Microsoft YaHei UI", 11, "bold"))
+        cal_title.pack(side="left")
+        ttk.Button(cal_head, text="›", style="Soft.TButton",
+                   command=lambda: shift_month(1)).pack(side="right")
+        ttk.Button(cal_head, text="‹", style="Soft.TButton",
+                   command=lambda: shift_month(-1)).pack(side="right", padx=4)
+        cal_grid = tk.Frame(right, bg=CARD)
+        cal_grid.pack(fill="x", padx=14)
+        tk.Label(right, text="日程详情", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+        sched_wrap = tk.Frame(right, bg=SOFT_GREY, highlightbackground=BORDER,
+                              highlightthickness=1)
+        sched_wrap.pack(fill="x", padx=14, pady=(0, 4))
+        sched_lbl = tk.Text(sched_wrap, bg=SOFT_GREY, fg=FG, height=5, wrap="word",
+                            relief="flat", highlightthickness=0, bd=0,
+                            font=("Microsoft YaHei UI", 9), padx=10, pady=8)
+        sched_sb = ttk.Scrollbar(sched_wrap, orient="vertical", command=sched_lbl.yview)
+        sched_lbl.configure(yscrollcommand=sched_sb.set, state="disabled")
+        sched_lbl.pack(side="left", fill="both", expand=True)
+        sched_sb.pack(side="right", fill="y")
+        def render_calendar():
+            for w in cal_grid.winfo_children():
+                w.destroy()
+            y, m = state["ym"]
+            cal_title.configure(text=f"{y} 年 {m} 月")
+            try:
+                hols = {}
+                for _h in planner_core.holidays_in_month(y, m):
+                    if isinstance(_h, dict) and _h.get("date"):
+                        hols.setdefault(str(_h["date"])[:10], _h)
+            except Exception:
+                hols = {}
+            for i, wd in enumerate("一二三四五六日"):
+                tk.Label(cal_grid, text=wd, bg=CARD, fg=MUTED,
+                         font=("Microsoft YaHei UI", 9, "bold")).grid(row=0, column=i, padx=3, pady=2)
+            for r_i, week in enumerate(_cal.monthcalendar(y, m)):
+                for c_i, day in enumerate(week):
+                    if not day:
+                        continue
+                    dstr = f"{y:04d}-{m:02d}-{day:02d}"
+                    hol = hols.get(dstr) or hols.get(day) or ""
+                    hol_name = hol.get("name", "") if isinstance(hol, dict) else str(hol)
+                    is_today = dstr == core.now_cst().strftime("%Y-%m-%d")
+                    is_sel = dstr == state["sel_day"]
+                    _bg = ACCENT if is_today else (SEL if is_sel else
+                          (SOFT_BLUE if hol_name else CARD))
+                    btn = tk.Button(cal_grid, text=f"{day}" + ("🎉" if hol_name else ""),
+                                    bg=_bg, fg="white" if is_today else
+                                    (MUTED if c_i >= 5 and not hol_name else FG),
+                                    bd=0, relief="flat", activebackground=SEL,
+                                    activeforeground=FG,
+                                    highlightbackground=ACCENT if is_sel else CARD,
+                                    highlightthickness=2 if is_sel else 0,
+                                    font=("Microsoft YaHei UI", 9,
+                                          "bold" if (is_today or hol_name) else "normal"),
+                                    cursor="hand2", width=4,
+                                    command=lambda d=dstr, h=hol_name: pick_day(d, h))
+                    btn.grid(row=r_i + 1, column=c_i, padx=3, pady=2)
+            render_schedule()
+        def render_schedule():
+            d = state["sel_day"]
+            try:
+                events = store.events_on(d)
+                hols = planner_core.holidays_on(_date.fromisoformat(d))
+            except Exception:
+                events, hols = [], []
+            lines = [f"📌 {d} 日程"]
+            for h in hols:
+                lines.append(f"🎉 {h.get('name','') if isinstance(h, dict) else h}")
+            for e in events:
+                lines.append(f"· {str(e.get('start',''))[11:16] or '全天'} {e.get('title','')}")
+            if len(lines) == 1:
+                lines.append("（无日程/节日）")
+            sched_lbl.configure(state="normal")
+            sched_lbl.delete("1.0", "end")
+            sched_lbl.insert("end", "\n".join(lines))
+            sched_lbl.configure(state="disabled")
+        def pick_day(dstr, hol_name=""):
+            state["sel_day"] = dstr
+            v_date.set(dstr)
+            render_calendar()
+            if hol_name:
+                self.show_festival_card(hol_name, dstr, preview=True)
+        def shift_month(delta):
+            y, m = state["ym"]
+            m += delta
+            if m < 1:
+                y, m = y - 1, 12
+            elif m > 12:
+                y, m = y + 1, 1
+            state["ym"] = [y, m]
+            render_calendar()
+        # 添加待办/日程表单
+        tk.Label(right, text="添加待办 / 日程", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=14, pady=(12, 2))
+        v_title = tk.StringVar()
+        ttk.Entry(right, textvariable=v_title).pack(fill="x", padx=14)
+        row2 = tk.Frame(right, bg=CARD)
+        row2.pack(fill="x", padx=14, pady=8)
+        tk.Label(row2, text="日期", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        v_date = tk.StringVar(value=state["sel_day"])
+        ttk.Entry(row2, textvariable=v_date, width=12).pack(side="left", padx=6)
+        v_pri = tk.StringVar(value="中")
+        ttk.Combobox(row2, textvariable=v_pri, state="readonly", width=6,
+                     values=("高", "中", "低")).pack(side="left")
+        def add_todo():
+            if not v_title.get().strip():
+                return
+            store.add_todo(v_title.get().strip(), due_date=v_date.get().strip(),
+                           priority=v_pri.get())
+            v_title.set("")
+            reload_todos()
+        def add_event():
+            if not v_title.get().strip():
+                return
+            store.add_event(v_title.get().strip(), start=v_date.get().strip(),
+                            end=v_date.get().strip(), all_day=True)
+            v_title.set("")
+            render_schedule()
+        btns = tk.Frame(right, bg=CARD)
+        btns.pack(fill="x", padx=14)
+        ttk.Button(btns, text="＋ 待办", style="Accent.TButton", command=add_todo).pack(side="left")
+        ttk.Button(btns, text="＋ 日程", command=add_event).pack(side="left", padx=8)
+        def toggle_done():
+            sel = lb.curselection()
+            if sel and sel[0] < len(todos["rows"]):
+                t = todos["rows"][sel[0]]
+                store.set_todo_done(t["id"], not t.get("done"))
+                reload_todos()
+        def delete_todo():
+            sel = lb.curselection()
+            if sel and sel[0] < len(todos["rows"]):
+                store.delete_todo(todos["rows"][sel[0]]["id"])
+                reload_todos()
+        lb.bind("<Double-1>", lambda e: toggle_done())
+        bar = tk.Frame(left, bg=CARD)
+        bar.pack(fill="x", padx=12, pady=(0, 12))
+        ttk.Button(bar, text="✓ 完成/恢复（或双击）", command=toggle_done).pack(side="left")
+        ttk.Button(bar, text="删除待办", style="Soft.TButton", command=delete_todo).pack(side="left", padx=8)
+        tk.Label(bar, text="ICS 可与 Google/Outlook/Apple 日历互导（文件同步，非账号直连）",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="right")
+        def ics(exp):
+            from tkinter import filedialog
+            if exp:
+                path = filedialog.asksaveasfilename(defaultextension=".ics", parent=win,
+                                                    filetypes=[("ICS 日历", "*.ics")])
+                if path:
+                    store.export_ics_file(path)
+                    messagebox.showinfo("ICS", "已导出，可导入 Google/Outlook/Apple 日历", parent=win)
+            else:
+                path = filedialog.askopenfilename(parent=win,
+                                                  filetypes=[("ICS 日历", "*.ics")])
+                if path:
+                    try:
+                        n = store.import_ics_file(path)
+                        messagebox.showinfo("ICS", f"导入完成：{n}", parent=win)
+                        render_schedule()
+                    except Exception as e:
+                        messagebox.showerror("ICS 导入", str(e), parent=win)
+        def todo_html():
+            try:
+                today = core.now_cst().date()
+                path = core.make_todo_summary_html()
+                platform_utils.open_path(path)
+            except Exception as e:
+                messagebox.showerror("待办汇总", str(e), parent=win)
+        def _on_theme():
+            if win.winfo_exists():
+                reload_todos()
+                render_calendar()
+        self._theme_listeners.append(_on_theme)
+        win.bind("<Destroy>", lambda e: self._theme_listeners.remove(_on_theme)
+                 if _on_theme in self._theme_listeners else None)
+        reload_todos()
+        render_calendar()
 
     def _dialog_text(self, title, text, w=760, h=560):
         win = tk.Toplevel(self.root)
         win.title(title)
         win.geometry(f"{w}x{h}")
         win.configure(bg=CARD)
-        txt = tk.Text(win, wrap="word", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 10))
-        txt.pack(fill="both", expand=True, padx=14, pady=14)
+        txt = tk.Text(win, wrap="word", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 10),
+                      relief="flat", highlightthickness=0)
+        sb = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side="left", fill="both", expand=True, padx=(14, 0), pady=14)
+        sb.pack(side="right", fill="y", padx=(0, 8), pady=14)
         txt.insert("end", text)
         txt.configure(state="disabled")
         return win
@@ -940,6 +1809,13 @@ class App:
                          f"最近成功 {ch.get('last_success_at') or '-'}  "
                          f"连续失败 {ch.get('consecutive_failures', 0)}  "
                          f"最近错误 {ch.get('last_error') or '-'}")
+        try:  # v1.6.0 来源质量评分与降权系数
+            lines.append("\n来源质量（质量分/降权系数，低质来源排序自动降权）：")
+            for q in core.source_quality()[:15]:
+                lines.append(f"{q['source']}：{q['count']} 条 均分 {q['avg_score']} "
+                             f"精选率 {q['selected_rate']:.0%} 质量 {q['quality']} 权重 {q['weight']}")
+        except Exception:
+            pass
         self._dialog_text("通道健康状态", "\n".join(lines))
 
     def trends_dialog(self):
@@ -966,14 +1842,37 @@ class App:
                 parts.append(c.get("price_note", ""))
             except Exception:
                 pass
-        win = self._dialog_text("趋势周报 / 费用 / 去重", "\n".join(parts) or "暂无数据")
+        md_text = "# AI 热点趋势周报\n\n" + ("\n".join(parts) or "暂无数据")
+        win = self._dialog_text("趋势周报 / 费用 / 去重", md_text)
+        def _open_html():
+            try:
+                platform_utils.open_path(core.make_weekly_report_html(md_text))
+            except Exception as e:
+                messagebox.showerror("HTML 周报", str(e), parent=win)
+        ttk.Button(win, text="打开 HTML 周报", style="Accent.TButton",
+                   command=_open_html).pack(side="left", padx=(14, 6), pady=(0, 12))
         def _maint():
             try:
                 r = search_trends.db_maintenance(core.DB_PATH)
                 messagebox.showinfo("数据库维护", f"完成：{r}")
             except Exception as e:
                 messagebox.showerror("数据库维护", str(e))
-        ttk.Button(win, text="数据库维护（清理日志+优化）", command=_maint).pack(pady=(0, 12))
+        ttk.Button(win, text="数据库维护（清理日志+优化）", command=_maint).pack(side="left", pady=(0, 12))
+        def _usage():
+            try:
+                u = core.data_dir_usage()
+                top = "\n".join(f"{n}  {s/1024:.0f} KB" for n, s in u["files"][:6])
+                messagebox.showinfo("数据目录占用",
+                                    f"总占用 {u['total_bytes']/1024/1024:.1f} MB\n{top}", parent=win)
+            except Exception as e:
+                messagebox.showerror("数据占用", str(e), parent=win)
+        ttk.Button(win, text="数据占用", command=_usage).pack(side="left", padx=6, pady=(0, 12))
+        def _archive():
+            if messagebox.askyesno("自动归档", "清理 90 天前旧文章？收藏/稍后读保留。", parent=win):
+                n = core.archive_old_articles(90)
+                messagebox.showinfo("自动归档", f"已清理 {n} 条", parent=win)
+                self.refresh_articles(force=True)
+        ttk.Button(win, text="归档90天前", command=_archive).pack(side="left", pady=(0, 12))
 
     def sources_dialog(self):
         if sources_health is None:
@@ -1062,28 +1961,184 @@ class App:
         reload()
 
     # ---------------- 主题/收藏/学习/备份（v1.5.2） ----------------
-    def set_theme(self, name):
-        """选择背景主题并持久化，重启后全界面生效。"""
+    # ---- 滚轮：全局分发到指针下最近的可滚动祖先 ----
+    def _on_mousewheel(self, event):
+        if getattr(event, "delta", 0):
+            units = -int(event.delta / 120) or (-1 if event.delta > 0 else 1)
+        elif getattr(event, "num", None) == 4:
+            units = -3
+        elif getattr(event, "num", None) == 5:
+            units = 3
+        else:
+            return None
+        w = event.widget
+        while w is not None:
+            cls = w.winfo_class()
+            if cls in ("TCombobox", "TEntry", "Entry", "TScrollbar"):
+                return None
+            if cls in ("Treeview", "Text", "Listbox", "Canvas") and hasattr(w, "yview_scroll"):
+                try:
+                    w.yview_scroll(units * 3 if cls != "Canvas" else units * 3, "units")
+                except Exception:
+                    pass
+                return "break"
+            try:
+                parent = w.winfo_parent()
+                w = w.nametowidget(parent) if parent else None
+            except Exception:
+                return None
+        return None
+
+    def _apply_theme(self, name, persist=True):
+        """即时应用主题：更新全局色板、ttk 样式，并遍历全部窗口按旧色值重映射。"""
         if name not in THEMES:
             return
-        if name == self.theme:
-            messagebox.showinfo("背景主题", f"当前已是「{THEME_LABELS[name]}」主题。")
-            return
-        core.save_cfg({"theme": name})
+        old = THEMES.get(self.theme, THEMES["light"])
+        new = THEMES[name]
+        # 旧色值 -> 新色值（同值多角色时按优先级取先出现者）
+        cmap = {}
+        for role in ("BG", "CARD", "FG", "MUTED", "BORDER", "LINE", "ACCENT", "ACCENT_HOVER",
+                     "SOFT_BLUE", "SOFT_GREY", "INK", "GREEN", "RED", "ROW_ALT", "SEL",
+                     "HEAD_BG", "INPUT", "TIP_BG", "TIP_FG"):
+            cmap.setdefault(str(old[role]).upper(), new[role])
         self.theme = name
+        globals().update(new)
+        self._configure_styles()
+        opts = ("background", "foreground", "highlightbackground", "highlightcolor",
+                "activebackground", "activeforeground", "selectbackground",
+                "selectforeground", "insertbackground", "troughcolor",
+                "disabledforeground", "readonlybackground")
+        def walk(w):
+            try:
+                if not isinstance(w, ttk.Widget):
+                    kw = {}
+                    for o in opts:
+                        try:
+                            v = str(w.cget(o))
+                        except Exception:
+                            continue
+                        if v.upper() in cmap:
+                            kw[o] = cmap[v.upper()]
+                    if kw:
+                        w.configure(**kw)
+                if isinstance(w, tk.Canvas):
+                    for item in w.find_all():
+                        for o in ("fill", "outline"):
+                            try:
+                                v = str(w.itemcget(item, o))
+                            except Exception:
+                                continue
+                            if v.upper() in cmap:
+                                w.itemconfigure(item, **{o: cmap[v.upper()]})
+                if isinstance(w, tk.Text):
+                    for tag in w.tag_names():
+                        kw = {}
+                        for o in ("foreground", "background"):
+                            try:
+                                v = str(w.tag_cget(tag, o))
+                            except Exception:
+                                continue
+                            if v and v.upper() in cmap:
+                                kw[o] = cmap[v.upper()]
+                        if kw:
+                            w.tag_configure(tag, **kw)
+                if isinstance(w, tk.Menu):
+                    w.configure(bg=CARD, fg=FG, activebackground=SOFT_BLUE, activeforeground=FG)
+            except Exception:
+                pass
+            for c in w.winfo_children():
+                walk(c)
+        walk(self.root)
+        # Treeview 标签色
+        try:
+            self.tree.tag_configure("odd", background=CARD, foreground=FG)
+            self.tree.tag_configure("even", background=ROW_ALT, foreground=FG)
+            self.tree.tag_configure("read", foreground=MUTED)
+            self.tree.tag_configure("hot", foreground=RED)
+        except Exception:
+            pass
+        self._sync_view_buttons()
         if hasattr(self, "_theme_var"):
             self._theme_var.set(name)
         if hasattr(self, "_theme_btn"):
             self._theme_btn.configure(text=f"🎨 {THEME_LABELS[name]}")
-        messagebox.showinfo("主题已切换",
-                            f"已切换为「{THEME_LABELS[name]}」主题，重启软件后生效。")
+        self._card_sig = None
+        if getattr(self, "v_card", None) is not None and self.v_card.get():
+            self.refresh_articles(force=True)
+        for _cb in list(getattr(self, "_theme_listeners", [])):
+            try:
+                _cb()
+            except Exception:
+                pass
+        if persist:
+            core.save_cfg({"theme": name})
+
+    def set_theme(self, name):
+        """选择背景主题：即时生效并持久化，无需重启。"""
+        if name not in THEMES or name == self.theme:
+            return
+        self._apply_theme(name, persist=True)
 
     def toggle_theme(self):
-        """顶部按钮 / Ctrl+D：在全部背景主题间循环切换。"""
+        """Ctrl+D：在全部背景主题间循环，即时生效。"""
         names = list(THEME_LABELS)
         nxt = names[(names.index(self.theme) + 1) % len(names)] \
             if self.theme in names else "light"
         self.set_theme(nxt)
+
+    def theme_dialog(self):
+        """主题预览选择：悬停/点击整窗预览，应用确认、取消回退。"""
+        original = self.theme
+        chosen = {"name": original}
+        win = tk.Toplevel(self.root)
+        win.title("选择背景主题（悬停预览）")
+        win.geometry("640x430")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        tk.Label(win, text="悬停或点击主题卡片即可整窗预览，点「应用」保存，取消则恢复原主题。",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=18, pady=(14, 10))
+        grid = tk.Frame(win, bg=BG)
+        grid.pack(fill="both", expand=True, padx=18)
+        cards = {}
+        def preview(name):
+            chosen["name"] = name
+            if name != self.theme:
+                self._apply_theme(name, persist=False)
+            for n, fr in cards.items():
+                fr.configure(highlightbackground=ACCENT if n == name else BORDER,
+                             highlightthickness=2 if n == name else 1)
+        for i, (name, label) in enumerate(THEME_LABELS.items()):
+            pal = THEMES[name]
+            fr = tk.Frame(grid, bg=pal["CARD"], highlightbackground=BORDER,
+                          highlightthickness=1, cursor="hand2")
+            fr.grid(row=i // 4, column=i % 4, sticky="nsew", padx=6, pady=6)
+            grid.columnconfigure(i % 4, weight=1)
+            tk.Frame(fr, bg=pal["BG"], height=26).pack(fill="x", padx=8, pady=(8, 4))
+            tk.Frame(fr, bg=pal["ACCENT"], height=10).pack(fill="x", padx=8)
+            tk.Label(fr, text=label, bg=pal["CARD"], fg=pal["FG"],
+                     font=("Microsoft YaHei UI", 10, "bold")).pack(pady=(6, 2))
+            tk.Label(fr, text="Aa 热点", bg=pal["CARD"], fg=pal["MUTED"],
+                     font=("Microsoft YaHei UI", 8)).pack(pady=(0, 8))
+            cards[name] = fr
+            stack = [fr]
+            while stack:
+                w = stack.pop()
+                w.bind("<Enter>", lambda e, n=name: preview(n))
+                w.bind("<Button-1>", lambda e, n=name: preview(n))
+                stack.extend(w.winfo_children())
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=18, pady=14)
+        def apply():
+            self._apply_theme(chosen["name"], persist=True)
+            win.destroy()
+        def cancel():
+            if self.theme != original:
+                self._apply_theme(original, persist=False)
+            win.destroy()
+        ttk.Button(bar, text="应用主题", style="Accent.TButton", command=apply).pack(side="right")
+        ttk.Button(bar, text="取消", style="Soft.TButton", command=cancel).pack(side="right", padx=8)
+        win.protocol("WM_DELETE_WINDOW", cancel)
+        preview(original)
 
     def _focus_search(self):
         try:
@@ -1091,6 +2146,77 @@ class App:
             self.search_entry.select_range(0, "end")
         except Exception:
             pass
+
+    def _turn_page(self, delta):
+        pages = max(1, (getattr(self, "_page_total", 0) + 99) // 100)
+        self._page = max(0, min(pages - 1, self._page + delta))
+        self.refresh_articles(force=True)
+
+    def set_density(self, density):
+        """v1.6.0 卡片密度：compact 紧凑 / comfort 舒适，持久化。"""
+        self._density = density
+        core.save_cfg({"card_density": density})
+        style = ttk.Style(self.root)
+        style.configure("Treeview", rowheight=30 if density == "compact" else 38)
+        self._card_sig = None
+        self.refresh_articles(force=True)
+
+    def custom_theme_dialog(self):
+        """v1.6.0 主题自定义取色器：选背景+强调色，派生整套色板即时预览保存。"""
+        from tkinter import colorchooser
+        cur = core.get_cfg().get("custom_theme") or {}
+        bg = colorchooser.askcolor(title="选择背景色", initialcolor=cur.get("bg", "#E8F0E9"),
+                                   parent=self.root)[1]
+        if not bg:
+            return
+        accent = colorchooser.askcolor(title="选择强调色",
+                                       initialcolor=cur.get("accent", "#2E7D32"),
+                                       parent=self.root)[1]
+        if not accent:
+            return
+        THEMES["custom"] = derive_custom_theme(bg, accent)
+        core.save_cfg({"custom_theme": {"bg": bg, "accent": accent}})
+        self.theme = ""  # 强制重映射
+        self._apply_theme("custom", persist=True)
+
+    def toggle_read_later(self):
+        r = self.cur_row
+        if not r:
+            return
+        conn = sqlite3.connect(core.DB_PATH, timeout=30)
+        row = conn.execute("SELECT coalesce(read_later,0) FROM articles WHERE id=?",
+                           (r[0],)).fetchone()
+        conn.close()
+        core.set_article_flag(r[0], read_later=not (row and row[0]))
+        self.refresh_articles(force=True)
+
+    def _set_progress(self, value):
+        if self.cur_row:
+            core.set_article_flag(self.cur_row[0], progress=int(float(value)))
+
+    def _register_global_hotkey(self):
+        """v1.6.0 全局快捷键 Ctrl+Alt+H 唤起窗口（Windows RegisterHotKey）。
+
+        非 Windows 或注册失败时降级：仅应用内 Ctrl+H 唤起/置顶，菜单中说明。
+        """
+        self.root.bind_all("<Control-h>", lambda e: self.show_from_tray())
+        if not platform_utils.IS_WINDOWS:
+            return
+        def worker():
+            try:
+                import ctypes
+                from ctypes import wintypes
+                user32 = ctypes.windll.user32
+                MOD_CONTROL, MOD_ALT, VK_H = 0x0002, 0x0001, 0x48
+                if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT, VK_H):
+                    return
+                msg = wintypes.MSG()
+                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                    if msg.message == 0x0312:  # WM_HOTKEY
+                        self.root.after(0, self.show_from_tray)
+            except Exception:
+                pass
+        threading.Thread(target=worker, daemon=True).start()
 
     def toggle_favorite(self):
         r = self.cur_row
@@ -1109,7 +2235,9 @@ class App:
         m.add_command(label="打开原文 / 视频", command=self.open_url)
         m.add_command(label="复制链接", command=self.copy_link)
         m.add_command(label="收藏 / 取消收藏", command=self.toggle_favorite)
+        m.add_command(label="稍后读 / 移出稍后读", command=self.toggle_read_later)
         m.add_command(label="存入学习收藏", command=self.save_to_learning)
+        m.add_command(label="加入今日待办", command=self.article_to_todo)
         m.tk_popup(event.x_root, event.y_root)
 
     def save_to_learning(self):
@@ -1496,7 +2624,7 @@ class App:
         bar.pack(fill="x", padx=12, pady=(10, 8))
         tk.Label(bar, text="日报日期：", bg=CARD, fg=FG).pack(side="left")
         dvar = tk.StringVar(value=date_str)
-        dates = sorted([fn[:-3] for fn in os.listdir(core.REPORT_DIR) if fn.endswith(".md")], reverse=True)
+        dates = sorted({fn.rsplit(".", 1)[0] for fn in os.listdir(core.REPORT_DIR) if fn.endswith((".md", ".html"))}, reverse=True)
         if date_str not in dates:
             dates.insert(0, date_str)
         dcb = ttk.Combobox(bar, textvariable=dvar, values=dates, width=13)
@@ -1600,6 +2728,43 @@ class App:
 
         ttk.Button(bar, text="加载", command=load_d).pack(side="left", padx=4)
         ttk.Button(bar, text="重新生成今日", command=regen).pack(side="left", padx=4)
+        def open_html():
+            try:
+                hp = core.make_daily_report_html(dvar.get().strip())
+                platform_utils.open_path(hp)
+            except Exception as e:
+                messagebox.showerror("HTML 日报", str(e), parent=win)
+        ttk.Button(bar, text="打开 HTML 日报", style="Accent.TButton", command=open_html).pack(side="right", padx=(6, 0))
+        def share_img():
+            if media_tools is None:
+                messagebox.showinfo("分享图", "media_tools 模块不可用", parent=win)
+                return
+            try:
+                rows = self.query_articles()[:8]
+                items = [{"title": r[3], "score": r[1], "source": r[2]} for r in rows]
+                out = os.path.join(core.REPORT_DIR, f"share-{dvar.get().strip()}.png")
+                res = media_tools.make_share_image("AI 热点日报", dvar.get().strip(), items, out)
+                if res:
+                    platform_utils.open_path(out)
+                else:
+                    messagebox.showinfo("分享图", "需要 Pillow 才能生成分享图（打包版已内置）。", parent=win)
+            except Exception as e:
+                messagebox.showerror("分享图", str(e), parent=win)
+        ttk.Button(bar, text="分享图", command=share_img).pack(side="right", padx=(6, 0))
+        def print_pdf():
+            try:
+                hp = core.make_daily_report_html(dvar.get().strip())
+                pdf = hp.rsplit(".", 1)[0] + ".pdf"
+                res = (media_tools.html_to_pdf_via_browser(hp, pdf, run=True)
+                       if media_tools else {"ok": False})
+                if res.get("ok"):
+                    platform_utils.open_path(pdf)
+                else:
+                    platform_utils.open_path(hp)
+                    messagebox.showinfo("打印 PDF", "未探测到 Edge/Chrome 或生成失败，已打开 HTML 日报，请用浏览器 Ctrl+P 另存 PDF。", parent=win)
+            except Exception as e:
+                messagebox.showerror("打印 PDF", str(e), parent=win)
+        ttk.Button(bar, text="打印 PDF", command=print_pdf).pack(side="right", padx=(6, 0))
         ttk.Button(bar, text="复制 Markdown", command=copy_md).pack(side="right")
         ttk.Button(bar, text="打开所在目录", command=lambda: platform_utils.open_path(core.REPORT_DIR)).pack(side="right", padx=6)
         render_md(open(p, encoding="utf-8").read())
@@ -2675,7 +3840,8 @@ class App:
     def help_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("使用指南")
-        win.geometry("740x540")
+        win.geometry("760x560")
+        win.configure(bg=CARD)
         win.transient(self.root)
         txt = (
             "快速上手三步走\n\n"
@@ -2695,8 +3861,15 @@ class App:
             "   • 点「立即采集并分析」可随时手动抓一轮；点「查看今日日报」查看精简可点击链接的日报。\n\n"
             "隐私说明：API Key 与 Cookie 仅保存在本软件所在目录的 config.json，不上传任何第三方。"
         )
-        tk.Label(win, text=txt, justify="left", anchor="nw", font=("Microsoft YaHei UI", 10),
-                 wraplength=700, padx=20, pady=18).pack(fill="both", expand=True)
+        body = tk.Text(win, wrap="word", bg=CARD, fg=FG, relief="flat",
+                       font=("Microsoft YaHei UI", 10), padx=20, pady=16,
+                       highlightthickness=0, spacing3=4)
+        sb = ttk.Scrollbar(win, orient="vertical", command=body.yview)
+        body.configure(yscrollcommand=sb.set)
+        body.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        body.insert("end", txt)
+        body.configure(state="disabled")
 
     # ---------------- 关闭与退出 ----------------
     def on_close(self):

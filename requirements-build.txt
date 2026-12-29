@@ -1,1 +1,4 @@
 pyinstaller>=6.0
+# v1.6.0 真实封面图/分享图（可选依赖，缺失时自动降级色块占位）
+# Pillow wheel 约 3-4MB，PyInstaller 单文件 exe 预计增大约 5-8MB
+Pillow>=10.0

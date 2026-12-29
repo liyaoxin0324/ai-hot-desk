@@ -22,6 +22,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 import platform_utils
+import report_html as _report_html
 try:
     import credentials_vault as _vault
     import llm_cost as _llm_cost
@@ -238,6 +239,7 @@ def pop_keyword_alerts():
 
 
 def init_db():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("""CREATE TABLE IF NOT EXISTS articles (
         id TEXT PRIMARY KEY,
@@ -268,8 +270,10 @@ def init_db():
             conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
         except Exception:
             pass
-    # 收藏 / 已读标记（v1.5.2）
-    for col, decl in (("favorite", "INTEGER DEFAULT 0"), ("read_at", "TEXT")):
+    # 收藏 / 已读标记（v1.5.2）；稍后读/阅读进度（v1.6.0）
+    for col, decl in (("favorite", "INTEGER DEFAULT 0"), ("read_at", "TEXT"),
+                      ("read_later", "INTEGER DEFAULT 0"),
+                      ("read_progress", "INTEGER DEFAULT 0")):
         try:
             conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
         except Exception:
@@ -304,18 +308,81 @@ def init_db():
 
 
 # ---------------- 收藏/已读/学习收藏/备份（v1.5.2） ----------------
-def set_article_flag(article_id, favorite=None, read=None):
-    """设置文章收藏/已读标记，返回 (favorite, read_at)。"""
+def set_article_flag(article_id, favorite=None, read=None, read_later=None, progress=None):
+    """设置文章收藏/已读/稍后读/阅读进度标记，返回 (favorite, read_at)。"""
     conn = sqlite3.connect(DB_PATH, timeout=30)
     if favorite is not None:
         conn.execute("UPDATE articles SET favorite=? WHERE id=?", (1 if favorite else 0, article_id))
     if read is not None:
         conn.execute("UPDATE articles SET read_at=? WHERE id=?",
                      (now_cst().isoformat(timespec="seconds") if read else None, article_id))
+    if read_later is not None:
+        conn.execute("UPDATE articles SET read_later=? WHERE id=?",
+                     (1 if read_later else 0, article_id))
+    if progress is not None:
+        conn.execute("UPDATE articles SET read_progress=? WHERE id=?",
+                     (max(0, min(100, int(progress))), article_id))
     conn.commit()
     row = conn.execute("SELECT favorite, read_at FROM articles WHERE id=?", (article_id,)).fetchone()
     conn.close()
     return row or (0, None)
+
+
+# ---------------- v1.6.0：来源质量/归档/数据占用 ----------------
+def source_quality(min_count=3):
+    """按来源统计质量分：平均分、精选率、收藏率合成 0-100，低质来源自动降权系数。
+
+    返回 [{source, count, avg_score, selected_rate, quality, weight}]，weight 0.5-1.0，
+    供排序降权与健康/周报展示；样本不足 min_count 的来源 weight=1 不降权。
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    rows = conn.execute(
+        """SELECT source, count(*), avg(score), avg(selected), avg(favorite)
+           FROM articles WHERE source IS NOT NULL AND source!=''
+           GROUP BY source ORDER BY count(*) DESC""").fetchall()
+    conn.close()
+    out = []
+    for source, cnt, avg_score, sel_rate, fav_rate in rows:
+        quality = round(min(100.0, (avg_score or 0) * 6 + (sel_rate or 0) * 30
+                            + (fav_rate or 0) * 10), 1)
+        weight = 1.0 if cnt < min_count else round(0.5 + quality / 200.0, 3)
+        out.append({"source": source, "count": cnt, "avg_score": round(avg_score or 0, 2),
+                    "selected_rate": round(sel_rate or 0, 3), "quality": quality,
+                    "weight": min(1.0, weight)})
+    return out
+
+
+def data_dir_usage():
+    """数据目录占用：{total_bytes, files:[(name,bytes)...前10]}。"""
+    total, files = 0, []
+    for root, _dirs, names in os.walk(BASE):
+        for name in names:
+            try:
+                size = os.path.getsize(os.path.join(root, name))
+            except OSError:
+                continue
+            total += size
+            files.append((os.path.relpath(os.path.join(root, name), BASE), size))
+    files.sort(key=lambda x: -x[1])
+    return {"total_bytes": total, "files": files[:10]}
+
+
+def archive_old_articles(days=90, keep_favorite=True):
+    """自动归档：删除 days 天前入库且未收藏/未稍后读的文章，返回删除条数。
+
+    只删 articles 行（日报文件不动）；keep_favorite 时保留收藏与稍后读。
+    """
+    cutoff = (now_cst() - timedelta(days=max(7, int(days)))).strftime("%Y-%m-%d")
+    cond = "substr(coalesce(collected_at,created_at,''),1,10) < ? AND substr(coalesce(collected_at,created_at,''),1,10) != ''"
+    if keep_favorite:
+        cond += " AND coalesce(favorite,0)=0 AND coalesce(read_later,0)=0"
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    cur = conn.execute(f"DELETE FROM articles WHERE {cond}", (cutoff,))
+    n = cur.rowcount
+    conn.commit(); conn.close()
+    if n:
+        log("自动归档", f"清理 {days} 天前旧文章 {n} 条（保留收藏/稍后读）")
+    return n
 
 
 def extract_share_url(text):
@@ -392,6 +459,12 @@ def export_backup(path):
            if "key" not in k.lower() and "cookie" not in k.lower()}
     data = {"app": "ai-hot-desk", "exported_at": now_cst().isoformat(timespec="seconds"),
             "learning_items": learning_list(), "favorite_articles": favs, "config": cfg}
+    try:  # v1.6.0：备份包含待办/日历
+        import planner_core as _planner
+        data["planner"] = _planner.Planner(
+            os.path.join(DATA_DIR, "planner.db")).export_planner()
+    except Exception:
+        pass
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return len(data["learning_items"]), len(favs)
@@ -406,6 +479,13 @@ def import_backup(path):
         if (it.get("title", ""), it.get("url", "")) in existing:
             continue
         learning_save(it); n += 1
+    try:  # v1.6.0：导入待办/日历（去重在 planner_core 内）
+        if data.get("planner"):
+            import planner_core as _planner
+            _planner.Planner(
+                os.path.join(DATA_DIR, "planner.db")).import_planner(data["planner"])
+    except Exception:
+        pass
     return n
 
 
@@ -1521,9 +1601,77 @@ def make_daily_report(date_str=None):
         lines += _report_social_section(date_str, is_today)
     lines += _report_keyword_section(date_str, is_today)
     path = os.path.join(REPORT_DIR, f"{date_str}.md")
+    md_text = "\n".join(lines)
     with open(path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        f.write(md_text)
+    try:  # HTML 版同步生成（失败不影响 Markdown 日报）
+        with open(os.path.join(REPORT_DIR, f"{date_str}.html"), "w", encoding="utf-8") as f:
+            f.write(_report_html.render_report_html(md_text, date_str))
+    except Exception:
+        pass
     return path, len(rows)
+
+
+
+def _planner_store():
+    import planner_core
+    return planner_core.Planner(os.path.join(DATA_DIR, "planner.db"))
+
+
+def make_daily_report_html(date_str=None):
+    """生成（或刷新）HTML 日报并返回路径；Markdown 版保留。
+
+    v1.6.0：注入今日日程/今日待办（待办与日报联动），模板走配置 report_template。
+    """
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    md_path = os.path.join(REPORT_DIR, f"{date_str}.md")
+    if not os.path.exists(md_path):
+        make_daily_report(date_str)
+    with open(md_path, encoding="utf-8") as f:
+        md_text = f.read()
+    schedule_items = todo_items = None
+    try:
+        store = _planner_store()
+        schedule_items = store.events_on(date_str)
+        todo_items = store.todos_on(date_str)
+    except Exception:
+        pass
+    html_path = os.path.join(REPORT_DIR, f"{date_str}.html")
+    with open(html_path, "w", encoding="utf-8") as f:
+        f.write(_report_html.render_daily_html(
+            md_text, date_str,
+            template=get_cfg().get("report_template", "magazine"),
+            schedule_items=schedule_items, todo_items=todo_items))
+    return html_path
+
+
+def make_weekly_report_html(md_text, date_str=None):
+    """趋势周报 HTML（与日报统一走 report_html 样式），返回路径。"""
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    path = os.path.join(REPORT_DIR, f"weekly-{date_str}.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(_report_html.render_weekly_html(
+            md_text, date_str,
+            template=get_cfg().get("report_template", "magazine")))
+    return path
+
+
+def make_todo_summary_html(date_str=None):
+    """待办汇总 HTML（日/周/本月，统一 report_html 规范），返回路径。"""
+    from datetime import date as _date
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    today = _date.fromisoformat(date_str)
+    store = _planner_store()
+    by_scope = {"day": store.todos_on(date_str),
+                "week": store.todos_in_week(today),
+                "month": store.todos_in_month(today.year, today.month)}
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    path = os.path.join(REPORT_DIR, f"todos-{date_str}.html")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(_report_html.render_todo_summary_html(
+            by_scope, date_str,
+            template=get_cfg().get("report_template", "magazine")))
+    return path
 
 
 def push_daily_report_remote(date_str=None, count=0):
