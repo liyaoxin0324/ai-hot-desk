@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from tkinter import ttk, messagebox
 
 import desk_core as core
@@ -15,20 +16,44 @@ import qrcodegen
 import video_core
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
-BG = "#F2F5F9"
+BG = "#F4F6F9"
 CARD = "#FFFFFF"
-BORDER = "#E2E8F0"
-FG = "#1E293B"
-MUTED = "#64748B"
+BORDER = "#E6EAF0"
+LINE = "#EEF2F7"
+FG = "#111827"
+MUTED = "#6B7280"
 ACCENT = "#2563EB"
 ACCENT_HOVER = "#1D4ED8"
 SOFT_BLUE = "#EFF6FF"
+SOFT_GREY = "#F1F5F9"
+INK = "#111827"
 GREEN = "#16A34A"
 RED = "#DC2626"
 FONT_MAIN = ("Microsoft YaHei UI", 10)
 FONT_BOLD = ("Microsoft YaHei UI", 10, "bold")
+
+
+def draw_round_rect(canvas, x, y, w, h, r=8, fill="#FFFFFF", outline="", width=1):
+    """在 Canvas 上画圆角矩形（tkinter 没有原生圆角控件，用图元拼一个）。"""
+    canvas.delete("all")
+    if r <= 0:
+        canvas.create_rectangle(x, y, x + w, y + h, fill=fill, outline=outline, width=width)
+        return
+    canvas.create_rectangle(x + r, y, x + w - r, y + h, fill=fill, outline="")
+    canvas.create_rectangle(x, y + r, x + w, y + h - r, fill=fill, outline="")
+    for cx, cy, sa, sw in ((x + r, y + r, 90, 180), (x + w - r, y + r, 270, 180),
+                           (x + w - r, y + h - r, 0, 180), (x + r, y + h - r, 180, 180)):
+        canvas.create_arc(cx - r, cy - r, cx + r, cy + r, start=sa, extent=sw,
+                          style="pieslice", fill=fill, outline="")
+    if outline:
+        for cx, cy, sa, sw in ((x + r, y + r, 90, 180), (x + w - r, y + r, 270, 180),
+                               (x + w - r, y + h - r, 0, 180), (x + r, y + h - r, 180, 180)):
+            canvas.create_arc(cx - r, cy - r, cx + r, cy + r, start=sa, extent=sw,
+                              style="arc", outline=outline, width=width)
+        canvas.create_line(x + r, y, x + w - r, y, fill=outline)
+        canvas.create_line(x + r, y + h, x + w - r, y + h, fill=outline)
 
 
 def draw_qr(canvas, text, size_px=244):
@@ -88,6 +113,7 @@ class App:
         self._pbar_running = False
         self._last_log_text = ""
         self._build_ui()
+        self._sync_view_buttons()
         core.init_db()
         self._push_job_running = False
         threading.Thread(target=self._scheduler, daemon=True).start()
@@ -107,21 +133,24 @@ class App:
             style.theme_use("clam")
         except Exception:
             pass
-        style.configure("TButton", padding=(11, 6), font=("Microsoft YaHei UI", 9),
-                        background="#F8FAFC", foreground=FG, bordercolor="#CBD5E1", focusthickness=0)
-        style.map("TButton", background=[("active", "#EEF2FF")])
-        style.configure("Accent.TButton", padding=(12, 6), font=("Microsoft YaHei UI", 9, "bold"),
-                        background=ACCENT, foreground="white", bordercolor=ACCENT, focusthickness=0)
-        style.map("Accent.TButton", background=[("active", ACCENT_HOVER)])
-        style.configure("Treeview", rowheight=33, font=("Microsoft YaHei UI", 10),
+        style.configure("TButton", padding=(12, 7), font=("Microsoft YaHei UI", 9),
+                        background=CARD, foreground="#374151", bordercolor="#DDE3EA", focusthickness=0)
+        style.map("TButton", background=[("active", "#F3F6FA")])
+        style.configure("Accent.TButton", padding=(14, 7), font=("Microsoft YaHei UI", 9, "bold"),
+                        background=INK, foreground="white", bordercolor=INK, focusthickness=0)
+        style.map("Accent.TButton", background=[("active", "#1F2937")])
+        style.configure("Soft.TButton", padding=(12, 7), font=("Microsoft YaHei UI", 9),
+                        background=SOFT_GREY, foreground="#374151", bordercolor=SOFT_GREY, focusthickness=0)
+        style.map("Soft.TButton", background=[("active", "#E2E8F0")])
+        style.configure("Treeview", rowheight=34, font=("Microsoft YaHei UI", 10),
                         background=CARD, fieldbackground=CARD, foreground=FG, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", "#1E3A8A")])
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
-                        background="#F8FAFC", foreground="#475569", relief="flat", padding=(6, 7))
-        style.map("Treeview.Heading", background=[("active", "#F1F5F9")])
-        style.configure("TCombobox", padding=4)
+        style.map("Treeview", background=[("selected", "#EEF4FF")], foreground=[("selected", "#1E293B")])
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9),
+                        background="#FAFBFC", foreground="#6B7280", relief="flat", padding=(8, 9))
+        style.map("Treeview.Heading", background=[("active", "#F3F6FA")])
+        style.configure("TCombobox", padding=5, fieldbackground=CARD, bordercolor="#DDE3EA")
         style.configure("TNotebook", background=CARD, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(14, 8), font=("Microsoft YaHei UI", 9))
+        style.configure("TNotebook.Tab", padding=(16, 9), font=("Microsoft YaHei UI", 9))
         style.map("TNotebook.Tab", foreground=[("selected", ACCENT)])
 
         # 顶部菜单
@@ -148,112 +177,131 @@ class App:
         self.root.config(menu=menubar)
 
         # 顶部品牌栏
-        header = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        header.pack(fill="x", padx=14, pady=(12, 8))
-        left_h = tk.Frame(header, bg=CARD)
-        left_h.pack(side="left", padx=14, pady=10)
-        tk.Label(left_h, text="AI", bg=ACCENT, fg="white", font=("Microsoft YaHei UI", 13, "bold"),
-                 width=3, height=1).pack(side="left")
-        tf = tk.Frame(left_h, bg=CARD)
-        tf.pack(side="left", padx=10)
-        tk.Label(tf, text="AI 热点助手", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
-        tk.Label(tf, text="AI 资讯与公众号热点聚合 · DeepSeek 智能精选与日报", bg=CARD, fg=MUTED,
-                 font=("Microsoft YaHei UI", 8)).pack(anchor="w")
-        ttk.Button(header, text="立即采集并分析", style="Accent.TButton", command=self.trigger_run).pack(side="right", padx=(6, 14), pady=14)
-        ttk.Button(header, text="API Key 设置", command=self.api_dialog).pack(side="right", pady=14)
-        ttk.Button(header, text="使用指南", command=self.help_dialog).pack(side="right", padx=6, pady=14)
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=18, pady=(14, 10))
+        left_h = tk.Frame(header, bg=BG)
+        left_h.pack(side="left")
+        logo = tk.Canvas(left_h, width=40, height=40, bg=BG, highlightthickness=0)
+        logo.pack(side="left")
+        draw_round_rect(logo, 0, 0, 40, 40, r=12, fill=INK)
+        logo.create_text(20, 20, text="AH", fill="white", font=("Microsoft YaHei UI", 12, "bold"))
+        tf = tk.Frame(left_h, bg=BG)
+        tf.pack(side="left", padx=12)
+        tk.Label(tf, text="AI 热点助手", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 15, "bold")).pack(anchor="w")
+        tk.Label(tf, text="资讯 · 公众号 · 社会热搜 · 视频热点，每日精选成日报", bg=BG, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(2, 0))
+        ttk.Button(header, text="立即采集", style="Accent.TButton", command=self.trigger_run).pack(side="right", pady=6)
+        ttk.Button(header, text="使用指南", command=self.help_dialog).pack(side="right", padx=6, pady=6)
+        ttk.Button(header, text="API Key", command=self.api_dialog).pack(side="right", padx=6, pady=6)
 
         # 状态卡片行
         cards_row = tk.Frame(self.root, bg=BG)
-        cards_row.pack(fill="x", padx=14, pady=(0, 8))
+        cards_row.pack(fill="x", padx=18, pady=(0, 12))
         self.v_state = tk.StringVar(value="空闲")
         self.v_step = tk.StringVar(value="启动中")
         self.v_cnt = tk.StringVar(value="-")
         self.v_src = tk.StringVar(value="-")
         self.v_next = tk.StringVar(value="-")
         specs = [
-            ("运行状态", self.v_state, self.v_step),
-            ("热点精选 / 文章总数", self.v_cnt, "实时更新"),
-            ("公众号 / RSS 信息源", self.v_src, "实时更新"),
-            ("下次自动采集 / 推送", self.v_next, "定时自动执行"),
+            ("◷", "运行状态", self.v_state, self.v_step),
+            ("✦", "热点精选 / 文章总数", self.v_cnt, "实时更新"),
+            ("◈", "公众号 / RSS 信息源", self.v_src, "实时更新"),
+            ("⏱", "下次自动采集 / 推送", self.v_next, "定时自动执行"),
         ]
-        for i, (label, var, sub) in enumerate(specs):
+        for i, (icon, label, var, sub) in enumerate(specs):
             f = tk.Frame(cards_row, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-            f.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 4, 0 if i == 3 else 4))
+            f.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 6, 0 if i == 3 else 6))
             cards_row.columnconfigure(i, weight=1)
-            tk.Label(f, text=label, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=12, pady=(7, 0))
-            tk.Label(f, textvariable=var, bg=CARD, fg=FG, font=("Microsoft YaHei UI", 13, "bold"),
-                     anchor="w").pack(anchor="w", padx=12, pady=(0, 2))
+            row = tk.Frame(f, bg=CARD)
+            row.pack(fill="x", padx=16, pady=(14, 0))
+            tile = tk.Canvas(row, width=34, height=34, bg=CARD, highlightthickness=0)
+            tile.pack(side="left")
+            draw_round_rect(tile, 0, 0, 34, 34, r=10, fill=SOFT_GREY)
+            tile.create_text(17, 17, text=icon, fill="#64748B", font=("Microsoft YaHei UI", 12))
+            col = tk.Frame(row, bg=CARD)
+            col.pack(side="left", padx=12)
+            tk.Label(col, text=label, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+            tk.Label(col, textvariable=var, bg=CARD, fg=FG, font=("Microsoft YaHei UI", 15, "bold"),
+                     anchor="w").pack(anchor="w", pady=(1, 0))
             sv = tk.StringVar(value=sub or "") if not isinstance(sub, tk.StringVar) else sub
             tk.Label(f, textvariable=sv, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
-                     anchor="w").pack(anchor="w", padx=12, pady=(0, 7))
+                     anchor="w").pack(anchor="w", padx=16, pady=(4, 14))
 
-        # 工具栏（公众号管理与筛选搜索）
+        # 工具栏（视图切换 + 操作）
         bar_box = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-        bar_box.pack(fill="x", padx=14, pady=(0, 8))
+        bar_box.pack(fill="x", padx=18, pady=(0, 12))
         bar1 = tk.Frame(bar_box, bg=CARD)
-        bar1.pack(fill="x", padx=10, pady=(8, 4))
-        ttk.Button(bar1, text="＋ 添加公众号", style="Accent.TButton",
-                   command=lambda: self.add_mp_dialog(0)).pack(side="left", padx=(0, 6))
-        ttk.Button(bar1, text="扫码授权·勾选公众号", command=lambda: self.add_mp_dialog(0)).pack(side="left", padx=4)
-        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(3)).pack(side="left", padx=4)
-        ttk.Button(bar1, text="抓取视频热点", command=self.trigger_video_hot).pack(side="left", padx=4)
-        ttk.Button(bar1, text="更新Cookie", command=self.cookie_dialog).pack(side="left", padx=4)
-        ttk.Separator(bar1, orient="vertical").pack(side="left", fill="y", padx=8, pady=3)
-        ttk.Button(bar1, text="生成今日日报", command=self.trigger_report).pack(side="left", padx=4)
-        ttk.Button(bar1, text="查看今日日报", command=lambda: self.view_report()).pack(side="left", padx=4)
-        ttk.Button(bar1, text="定时与推送设置", style="Accent.TButton", command=self.schedule_dialog).pack(side="left", padx=(10, 4))
+        bar1.pack(fill="x", padx=16, pady=(12, 6))
+        ttk.Button(bar1, text="＋ 添加公众号", command=lambda: self.add_mp_dialog(0)).pack(side="left")
+        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(3)).pack(side="left", padx=8)
+        ttk.Button(bar1, text="抓取视频热点", command=self.trigger_video_hot).pack(side="left")
+        ttk.Button(bar1, text="抓取社会热搜", command=self.trigger_social_hot).pack(side="left", padx=8)
+        ttk.Separator(bar1, orient="vertical").pack(side="left", fill="y", padx=12, pady=2)
+        ttk.Button(bar1, text="生成今日日报", command=self.trigger_report).pack(side="left")
+        ttk.Button(bar1, text="查看日报", command=lambda: self.view_report()).pack(side="left", padx=8)
+        ttk.Button(bar1, text="定时与推送设置", command=self.schedule_dialog).pack(side="left")
         ttk.Button(bar1, text="打开数据目录", command=lambda: os.startfile(core.BASE)).pack(side="right")
 
         bar2 = tk.Frame(bar_box, bg=CARD)
-        bar2.pack(fill="x", padx=10, pady=(4, 9))
-        tk.Label(bar2, text="视图：", bg=CARD, fg=MUTED).pack(side="left")
-        self.v_filter = tk.StringVar(value="精选热点（AI筛选）")
-        cb = ttk.Combobox(bar2, textvariable=self.v_filter, state="readonly", width=18,
-                          values=("精选热点（AI筛选）", "仅公众号文章", "视频热点（热门视频/话题）", "全部文章（最新入库）"))
-        cb.pack(side="left", padx=(2, 12))
-        cb.bind("<<ComboboxSelected>>", lambda e: self.refresh_articles(force=True))
+        bar2.pack(fill="x", padx=16, pady=(0, 12))
+        self.v_filter = tk.StringVar(value="精选热点")
+        self._view_buttons = []
+        views = [("精选热点", "精选热点（AI筛选）"), ("社会热搜", "社会热搜新闻"),
+                 ("视频热点", "视频热点（热门视频/话题）"), ("公众号", "仅公众号文章"),
+                 ("全部", "全部文章（最新入库）")]
+        for text, value in views:
+            b = tk.Button(bar2, text=text, bg=CARD, fg=MUTED, bd=0, relief="flat",
+                          font=("Microsoft YaHei UI", 9, "bold"), padx=14, pady=6, cursor="hand2",
+                          command=lambda v=value: self.set_view(v))
+            b.pack(side="left")
+            self._view_buttons.append((b, value))
+        tk.Frame(bar2, bg=LINE, height=1, width=1).pack(side="left", fill="y", padx=14)
 
-        tk.Label(bar2, text="排序：", bg=CARD, fg=MUTED).pack(side="left")
+        tk.Label(bar2, text="排序", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.v_sort = tk.StringVar(value="按评分优先")
-        cs = ttk.Combobox(bar2, textvariable=self.v_sort, state="readonly", width=11,
+        cs = ttk.Combobox(bar2, textvariable=self.v_sort, state="readonly", width=12,
                           values=("按评分优先", "按时间最新"))
-        cs.pack(side="left", padx=(2, 12))
+        cs.pack(side="left", padx=(6, 14))
         cs.bind("<<ComboboxSelected>>", lambda e: self.refresh_articles(force=True))
 
-        tk.Label(bar2, text="搜索：", bg=CARD, fg=MUTED).pack(side="left")
+        tk.Label(bar2, text="搜索", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.v_search = tk.StringVar()
-        se = ttk.Entry(bar2, textvariable=self.v_search, width=26)
-        se.pack(side="left", padx=(2, 6))
+        se = ttk.Entry(bar2, textvariable=self.v_search, width=24)
+        se.pack(side="left", padx=(6, 8))
         se.bind("<KeyRelease>", lambda e: self.refresh_articles(force=True))
-        ttk.Button(bar2, text="清空", command=lambda: (self.v_search.set(""), self.refresh_articles(force=True))).pack(side="left")
+        ttk.Button(bar2, text="清空", style="Soft.TButton",
+                   command=lambda: (self.v_search.set(""), self.refresh_articles(force=True))).pack(side="left")
         self.lbl_count = tk.Label(bar2, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9))
         self.lbl_count.pack(side="right")
 
-        # 底部进度与日志（先 pack 底部并 side=bottom，保证不会被主区域挤到窗口外）
-        bottom = tk.Frame(self.root, bg=BG)
-        bottom.pack(side="bottom", fill="x", padx=14, pady=(0, 10))
-        pb_row = tk.Frame(bottom, bg=BG)
-        pb_row.pack(fill="x", pady=(0, 4))
-        self.pbar = ttk.Progressbar(pb_row, mode="indeterminate", length=160)
-        self.pbar.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        self.lbl_running_hint = tk.Label(pb_row, text="", bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8))
-        self.lbl_running_hint.pack(side="right")
-        self.logbox = tk.Text(bottom, height=4, bg="#0F172A", fg="#CBD5E1", relief="flat",
-                              font=("Consolas", 9), state="disabled", padx=8, pady=5)
-        self.logbox.pack(fill="x")
+        # 底部状态条（日志改为弹窗）
+        bottom = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        bottom.pack(side="bottom", fill="x", padx=18, pady=(0, 14))
+        pb_row = tk.Frame(bottom, bg=CARD)
+        pb_row.pack(fill="x", padx=16, pady=10)
+        self.pbar = ttk.Progressbar(pb_row, mode="indeterminate", length=140)
+        self.pbar.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self.lbl_running_hint = tk.Label(pb_row, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        self.lbl_running_hint.pack(side="left")
+        ttk.Button(pb_row, text="运行日志", style="Soft.TButton", command=self.open_log_window).pack(side="right")
+        self.logbox = None  # 日志改为弹窗展示
 
         # 主区域
         main = ttk.PanedWindow(self.root, orient="horizontal")
-        main.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        main.pack(fill="both", expand=True, padx=18, pady=(0, 12))
 
         left = tk.Frame(main, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         right = tk.Frame(main, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         main.add(left, weight=3)
         main.add(right, weight=2)
 
-        tk.Label(left, text="当前热点列表（完整标题 · 悬停看摘要 · 双击打开原文）", bg=CARD, fg=FG,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 6))
+        lh = tk.Frame(left, bg=CARD)
+        lh.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(lh, text="热点列表", bg=CARD, fg=FG,
+                 font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        tk.Label(lh, text="悬停看摘要　双击打开原文 / 视频", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="right")
 
         cols = ("score", "source", "title", "published")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
@@ -262,11 +310,11 @@ class App:
             self.tree.heading(cid, text=txt)
             self.tree.column(cid, width=w, stretch=st, anchor="center" if cid == "score" else "w")
         self.tree.tag_configure("odd", background="#FFFFFF")
-        self.tree.tag_configure("even", background="#F8FAFC")
+        self.tree.tag_configure("even", background="#FAFBFC")
         sb = ttk.Scrollbar(left, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=(0, 10))
-        sb.pack(side="right", fill="y", padx=(0, 8), pady=(0, 10))
+        self.tree.pack(side="left", fill="both", expand=True, padx=(12, 0), pady=(0, 14))
+        sb.pack(side="right", fill="y", padx=(0, 12), pady=(0, 14))
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", lambda e: self.open_url())
         self.tree.bind("<Motion>", self._on_motion)
@@ -274,31 +322,33 @@ class App:
 
         # 右侧详情
         rh = tk.Frame(right, bg=CARD)
-        rh.pack(fill="x", padx=14, pady=(10, 4))
-        tk.Label(rh, text="热点详情", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
-        ttk.Button(rh, text="复制链接", command=self.copy_link).pack(side="right", padx=(6, 0))
+        rh.pack(fill="x", padx=16, pady=(14, 6))
+        tk.Label(rh, text="详情", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
+        ttk.Button(rh, text="复制链接", style="Soft.TButton", command=self.copy_link).pack(side="right", padx=(8, 0))
         ttk.Button(rh, text="打开原文 / 视频", style="Accent.TButton", command=self.open_url).pack(side="right")
 
-        self.d_title = tk.Label(right, text="点击左侧任意一条热点查看详情", bg=CARD, fg=FG,
-                                font=("Microsoft YaHei UI", 12, "bold"), wraplength=460, justify="left", anchor="nw")
-        self.d_title.pack(fill="x", padx=14, pady=(4, 4))
+        self.d_title = tk.Label(right, text="在左侧选择一条内容", bg=CARD, fg=FG,
+                                font=("Microsoft YaHei UI", 13, "bold"), wraplength=460, justify="left", anchor="nw")
+        self.d_title.pack(fill="x", padx=16, pady=(4, 6))
         self.d_title.bind("<Configure>", lambda e: self.d_title.configure(wraplength=max(220, e.width - 4)))
         self.d_meta = tk.Label(right, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="w")
-        self.d_meta.pack(fill="x", padx=14, pady=(0, 8))
+        self.d_meta.pack(fill="x", padx=16, pady=(0, 10))
 
-        sum_box = tk.Frame(right, bg=SOFT_BLUE, highlightbackground="#DBEAFE", highlightthickness=1)
-        sum_box.pack(fill="x", padx=14, pady=(0, 8))
-        tk.Label(sum_box, text="AI 详细摘要", bg=SOFT_BLUE, fg=ACCENT,
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=10, pady=(7, 2))
-        self.d_sum = tk.Text(sum_box, height=6, wrap="word", bg=SOFT_BLUE, fg=FG, relief="flat",
-                             font=("Microsoft YaHei UI", 10), padx=4, pady=2, state="disabled")
-        self.d_sum.pack(fill="x", padx=8, pady=(0, 6))
+        sum_box = tk.Frame(right, bg=SOFT_GREY, highlightbackground=BORDER, highlightthickness=1)
+        sum_box.pack(fill="x", padx=16, pady=(0, 10))
+        tk.Label(sum_box, text="要点速览", bg=SOFT_GREY, fg="#475569",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=12, pady=(9, 2))
+        self.d_sum = tk.Text(sum_box, height=7, wrap="word", bg=SOFT_GREY, fg=FG, relief="flat",
+                             font=("Microsoft YaHei UI", 10), padx=6, pady=2, state="disabled",
+                             highlightthickness=0, spacing1=2, spacing3=2)
+        self.d_sum.pack(fill="x", padx=10, pady=(0, 8))
 
-        tk.Label(right, text="内容节选", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=14)
-        self.detail = tk.Text(right, wrap="word", bg="#FAFBFD", fg="#334155", relief="flat",
-                              font=("Microsoft YaHei UI", 10), padx=10, pady=8,
+        tk.Label(right, text="原文节选", bg=CARD, fg="#475569",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(anchor="w", padx=16)
+        self.detail = tk.Text(right, wrap="word", bg="#FAFBFC", fg="#475569", relief="flat",
+                              font=("Microsoft YaHei UI", 10), padx=12, pady=10,
                               highlightbackground=BORDER, highlightthickness=1)
-        self.detail.pack(fill="both", expand=True, padx=14, pady=(4, 12))
+        self.detail.pack(fill="both", expand=True, padx=16, pady=(6, 16))
         self.detail.configure(state="disabled")
 
     # ---------------- 后台调度 ----------------
@@ -445,6 +495,9 @@ class App:
         elif mode.startswith("仅公众号"):
             where = "WHERE source_type='mp'"
             params = ()
+        elif mode.startswith("社会热搜"):
+            where = "WHERE source_type='social'"
+            params = ()
         elif mode.startswith("视频热点"):
             where = f"WHERE source_type IN ({video_types})"
             params = core.VIDEO_TYPES
@@ -453,6 +506,9 @@ class App:
             params = ()
         if mode.startswith("视频热点"):
             order = ("ORDER BY analyzed DESC, score DESC, heat DESC"
+                     if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC")
+        elif mode.startswith("社会热搜"):
+            order = ("ORDER BY analyzed DESC, ai_related DESC, score DESC, heat DESC"
                      if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC")
         else:
             order = "ORDER BY score DESC, created_at DESC" if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC"
@@ -465,6 +521,19 @@ class App:
         if kw:
             rows = [r for r in rows if kw in f"{r[3]}\n{r[2]}\n{r[6] or ''}".lower()]
         return rows[:400]
+
+    def set_view(self, value):
+        """切换顶部视图（分段控件）。"""
+        self.v_filter.set(value)
+        self._sync_view_buttons()
+        self.refresh_articles(force=True)
+
+    def _sync_view_buttons(self):
+        cur = self.v_filter.get()
+        for btn, value in getattr(self, "_view_buttons", []):
+            active = (value == cur)
+            btn.configure(bg="#EAF1FF" if active else CARD,
+                          fg=ACCENT if active else MUTED)
 
     def refresh_ui(self):
         try:
@@ -504,11 +573,8 @@ class App:
                 content = "".join(lines)
                 if content != self._last_log_text:
                     self._last_log_text = content
-                    self.logbox.configure(state="normal")
-                    self.logbox.delete("1.0", "end")
-                    self.logbox.insert("end", content)
-                    self.logbox.see("end")
-                    self.logbox.configure(state="disabled")
+                    if getattr(self, "_log_text_widget", None) is not None:
+                        self._refresh_log_text()
 
             self.refresh_articles()
         except Exception:
@@ -642,8 +708,95 @@ class App:
     def trigger_run(self):
         self.run_bg(core.run_cycle, "用户点击「立即采集并分析」")
 
+    def trigger_social_hot(self):
+        """抓取社会热搜新闻（微博/知乎/官媒等）并生成摘要。"""
+        def job():
+            core.init_db()
+            n = core.collect_social_news()
+            done, hit = core.analyze_social_news(limit=24)
+            core.log("社会热搜已更新", f"新增 {n} 条，生成摘要 {done} 条（AI 相关 {hit} 条）")
+
+            def after():
+                self.set_view("社会热搜新闻")
+                self.refresh_ui()
+                messagebox.showinfo("社会热搜已更新",
+                                    f"新增 {n} 条热点，生成摘要 {done} 条。\n"
+                                    "列表已切换到「社会热搜」，双击条目可打开原文。")
+            self.root.after(0, after)
+        self.run_bg(job, "正在抓取微博 / 知乎 / 官媒 / 澎湃 / 财联社等社会热搜…")
+
+    def open_log_window(self):
+        """运行日志弹窗（不再常驻底部）。"""
+        win = getattr(self, "_log_win", None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_force()
+            self._refresh_log_text()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("运行日志")
+        win.geometry("860x520")
+        win.minsize(620, 360)
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        self._log_win = win
+        self._log_text_widget = tk.Text(win, wrap="word", bg="#FBFCFD", fg="#334155", relief="flat",
+                                        font=("Consolas", 9), padx=14, pady=12,
+                                        highlightbackground=BORDER, highlightthickness=1)
+        sb = ttk.Scrollbar(win, orient="vertical", command=self._log_text_widget.yview)
+        self._log_text_widget.configure(yscrollcommand=sb.set)
+        self._log_text_widget.pack(side="left", fill="both", expand=True, padx=(14, 0), pady=14)
+        sb.pack(side="right", fill="y", padx=(0, 14), pady=14)
+        bar = tk.Frame(win, bg=CARD)
+        bar.pack(side="bottom", fill="x", padx=14, pady=(0, 12))
+
+        def copy_all():
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(self._log_text_widget.get("1.0", "end"))
+            except Exception:
+                pass
+
+        ttk.Button(bar, text="复制全部", style="Soft.TButton", command=copy_all).pack(side="left")
+        ttk.Button(bar, text="清空", style="Soft.TButton", command=self._clear_log).pack(side="left", padx=8)
+        ttk.Button(bar, text="刷新", command=self._refresh_log_text).pack(side="left")
+        ttk.Button(bar, text="关闭", style="Accent.TButton", command=win.destroy).pack(side="right")
+        self._refresh_log_text()
+        win.protocol("WM_DELETE_WINDOW", lambda: self._close_log_window())
+
+    def _close_log_window(self):
+        win = getattr(self, "_log_win", None)
+        if win is not None and win.winfo_exists():
+            win.destroy()
+        self._log_win = None
+        self._log_text_widget = None
+
+    def _refresh_log_text(self):
+        w = getattr(self, "_log_text_widget", None)
+        if w is None:
+            return
+        content = ""
+        if os.path.exists(core.LOG_PATH):
+            try:
+                with open(core.LOG_PATH, encoding="utf-8", errors="ignore") as f:
+                    content = "".join(f.readlines()[-400:])
+            except Exception:
+                content = ""
+        w.configure(state="normal")
+        w.delete("1.0", "end")
+        w.insert("end", content or "（暂无日志）")
+        w.configure(state="disabled")
+        w.see("end")
+
+    def _clear_log(self):
+        try:
+            if os.path.exists(core.LOG_PATH):
+                open(core.LOG_PATH, "w", encoding="utf-8").close()
+        except Exception:
+            pass
+        self._refresh_log_text()
+
     def trigger_video_hot(self):
-        """只抓取视频热点并生成视频摘要（不跑 RSS 全量采集）。"""
         def job():
             core.init_db()
             n = core.collect_video_hot()
@@ -1077,42 +1230,144 @@ class App:
         tk.Label(tab_link, text="获取方法：在微信里打开该公众号任意一篇文章 → 右上角「···」→「复制链接」→ 回到这里 Ctrl+V 粘贴。\n"
                                 "优点：无需 Cookie、无需先在微信读书关注、可以添加全网任意公众号！",
                  bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 8))
-        t_links = tk.Text(tab_link, height=8, wrap="word", font=("Consolas", 10), bg="#F8FAFC",
+        t_links = tk.Text(tab_link, height=6, wrap="word", font=("Consolas", 10), bg="#FAFBFC",
                           fg=FG, highlightthickness=1, highlightbackground=BORDER, relief="flat")
         t_links.pack(fill="x", padx=16)
-        res_links = tk.Text(tab_link, wrap="word", font=FONT_MAIN, bg=CARD, fg=FG,
-                            highlightthickness=1, highlightbackground=BORDER, relief="flat", state="disabled")
-        res_links.tag_configure("ok", foreground=GREEN)
-        res_links.tag_configure("err", foreground=RED)
-        res_links.pack(fill="both", expand=True, padx=16, pady=8)
+
+        res_head = tk.Frame(tab_link, bg=CARD)
+        res_head.pack(fill="x", padx=16, pady=(10, 4))
+        tk.Label(res_head, text="解析结果", bg=CARD, fg="#475569",
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        tk.Label(res_head, text="选中一行后可读取原文、打开公众号主页或复制 ID", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="right")
+
+        res_tree = ttk.Treeview(tab_link, columns=("name", "id", "status"), show="headings", height=6)
+        for cid, txt, w in (("name", "公众号名称", 240), ("id", "公众号 ID", 230), ("status", "状态", 300)):
+            res_tree.heading(cid, text=txt)
+            res_tree.column(cid, width=w, anchor="w")
+        res_tree.tag_configure("odd", background="#FFFFFF")
+        res_tree.tag_configure("even", background="#FAFBFC")
+        res_tree.pack(fill="x", padx=16)
+        link_records = {}
+
+        act_link = tk.Frame(tab_link, bg=CARD)
+        act_link.pack(fill="x", padx=16, pady=8)
+        preview = tk.Text(tab_link, height=9, wrap="word", font=FONT_MAIN, bg="#FAFBFC", relief="flat",
+                          highlightthickness=1, highlightbackground=BORDER, fg=FG)
+        preview.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+
+        def current_link_rec():
+            sel = res_tree.selection()
+            if not sel:
+                messagebox.showinfo("提示", "请先在解析结果里选中一行", parent=win)
+                return None
+            return link_records.get(sel[0])
+
+        def do_read_article():
+            rec = current_link_rec()
+            if not rec:
+                return
+            mid = rec["id"]
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("end", f"正在读取《{rec['name']}》最新一篇…\n")
+            preview.configure(state="disabled")
+
+            def job():
+                try:
+                    art = core.fetch_mp_article(mid)
+                except Exception as e:
+                    def fail():
+                        preview.configure(state="normal")
+                        preview.delete("1.0", "end")
+                        preview.insert("end", f"读取失败：{str(e)[:120]}\n\n"
+                                       f"可点「浏览器打开原文」直接查看文章页面。")
+                        preview.configure(state="disabled")
+                    ui_call(win, fail)
+                    return
+
+                def show():
+                    preview.configure(state="normal")
+                    preview.delete("1.0", "end")
+                    preview.insert("end", f"{art['title']}\n{art['url']}\n\n{art['body'] or '（正文需在微信内查看）'}")
+                    preview.configure(state="disabled")
+                ui_call(win, show)
+            threading.Thread(target=job, daemon=True).start()
+
+        def open_in_browser():
+            rec = current_link_rec()
+            if not rec:
+                return
+            try:
+                webbrowser.open(rec["url"])
+            except Exception as e:
+                messagebox.showerror("打开失败", str(e)[:120], parent=win)
+
+        def open_homepage():
+            rec = current_link_rec()
+            if not rec:
+                return
+            url = rec.get("home") or ""
+            if not url:
+                messagebox.showinfo("提示", "未取到该公众号主页地址，可先复制 ID 到微信搜索", parent=win)
+                return
+            try:
+                webbrowser.open(url)
+            except Exception as e:
+                messagebox.showerror("打开失败", str(e)[:120], parent=win)
+
+        def copy_mp_id():
+            rec = current_link_rec()
+            if not rec:
+                return
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(rec["id"])
+            except Exception:
+                pass
+
+        ttk.Button(act_link, text="读取原文", style="Accent.TButton", command=do_read_article).pack(side="left")
+        ttk.Button(act_link, text="浏览器打开原文", command=open_in_browser).pack(side="left", padx=8)
+        ttk.Button(act_link, text="打开公众号主页", command=open_homepage).pack(side="left")
+        ttk.Button(act_link, text="复制公众号 ID", command=copy_mp_id).pack(side="left", padx=8)
 
         def run_link_parse():
             txt = t_links.get("1.0", "end").strip()
             if not txt:
                 messagebox.showinfo("提示", "请先粘贴至少一个公众号文章链接", parent=win)
                 return
-            res_links.configure(state="normal")
-            res_links.delete("1.0", "end")
-            res_links.insert("end", "正在解析链接…\n")
-            res_links.configure(state="disabled")
+            res_tree.delete(*res_tree.get_children())
+            link_records.clear()
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("end", "正在解析链接…\n")
+            preview.configure(state="disabled")
 
             def job():
                 results = core.add_mps_from_text_urls(txt)
+                extra = core.parse_link_details(txt)
 
                 def show():
-                    res_links.configure(state="normal")
-                    res_links.delete("1.0", "end")
+                    res_tree.delete(*res_tree.get_children())
+                    preview.configure(state="normal")
+                    preview.delete("1.0", "end")
                     for ok, label, msg in results:
-                        mark = "✔ 成功：" if ok else "✘ 失败："
-                        res_links.insert("end", f"{mark}{label}（{msg}）\n", "ok" if ok else "err")
-                    res_links.configure(state="disabled")
+                        mark = "✔ 已添加：" if ok else "✘ 失败："
+                        rec = extra.get(label, {})
+                        row_id = res_tree.insert("", "end", values=(label, rec.get("id", ""),
+                                                                   f"{mark}{msg}"))
+                        link_records[row_id] = {"name": label, "id": rec.get("id", ""),
+                                                "url": rec.get("url", ""), "home": rec.get("home", "")}
+                    if not results:
+                        preview.insert("end", "没有解析到可识别的公众号文章链接。")
+                    preview.configure(state="disabled")
                 ui_call(win, show)
             threading.Thread(target=job, daemon=True).start()
 
         lb1 = tk.Frame(tab_link, bg=CARD)
-        lb1.pack(fill="x", padx=16, pady=(2, 6))
+        lb1.pack(fill="x", padx=16, pady=(8, 6))
         ttk.Button(lb1, text="解析并添加", style="Accent.TButton", command=run_link_parse).pack(side="left")
-        ttk.Button(lb1, text="清空输入", command=lambda: t_links.delete("1.0", "end")).pack(side="left", padx=8)
+        ttk.Button(lb1, text="清空输入", style="Soft.TButton", command=lambda: t_links.delete("1.0", "end")).pack(side="left", padx=8)
 
         # ===== Tab 2: 书架名称匹配 / 手动 ID =====
         tab_name = tk.Frame(nb, bg=CARD)
@@ -1482,9 +1737,21 @@ class App:
         r_v.pack(fill="x", padx=20, pady=(2, 4))
         tk.Label(r_v, text="每个平台最多取：", bg=CARD, fg=FG).pack(side="left")
         e_vlim = ttk.Entry(r_v, width=8)
-        e_vlim.insert(0, str(cfg.get("video_hot_limit", 20)))
+        e_vlim.insert(0, str(cfg.get("video_hot_limit", 12)))
         e_vlim.pack(side="left", padx=6)
         tk.Label(r_v, text="条　｜　视频热点会出现在日报「视频热点」区块", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+
+        v_social = tk.BooleanVar(value=cfg.get("social_hot_enabled", True))
+        tk.Checkbutton(win, text="采集社会热搜新闻（微博 / 知乎 / 头条 / 抖音热榜 + 澎湃 / 财联社 / 新浪 / 官媒）",
+                       variable=v_social, bg=CARD, fg=FG, font=FONT_BOLD, anchor="w", padx=20).pack(fill="x", pady=(8, 0))
+        r_s = tk.Frame(win, bg=CARD)
+        r_s.pack(fill="x", padx=20, pady=(2, 4))
+        tk.Label(r_s, text="每个来源最多取：", bg=CARD, fg=FG).pack(side="left")
+        e_slim = ttk.Entry(r_s, width=8)
+        e_slim.insert(0, str(cfg.get("social_limit", 12)))
+        e_slim.pack(side="left", padx=6)
+        tk.Label(r_s, text="条　｜　社会热搜会出现在日报「社会热搜新闻」区块", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(side="left")
 
         tk.Label(win, text="画面解读（可选，用于「看视频实操」）：填入 OpenAI 兼容多模态接口后，"
@@ -1562,7 +1829,9 @@ class App:
                 "push_wechat_channel": ch_vals[cb_ch.current()],
                 "push_wechat_key": e_key.get().strip(),
                 "video_hot_enabled": bool(v_video.get()),
-                "video_hot_limit": max(3, min(50, int(e_vlim.get().strip() or "20"))),
+                "video_hot_limit": max(3, min(50, int(e_vlim.get().strip() or "12"))),
+                "social_hot_enabled": bool(v_social.get()),
+                "social_limit": max(3, min(50, int(e_slim.get().strip() or "12"))),
                 "vision_base_url": e_vurl.get().strip(),
                 "vision_api_key": e_vkey.get().strip(),
                 "vision_model": e_vmodel.get().strip(),
