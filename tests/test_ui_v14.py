@@ -42,7 +42,8 @@ class UiStructureTests(unittest.TestCase):
     def test_view_segments_include_social_hot(self):
         labels = [b.cget("text") for b, _ in self.app._view_buttons]
         self.assertIn("社会热搜", labels)
-        self.assertEqual(len(labels), 5)
+        self.assertIn("关键词", labels)
+        self.assertEqual(len(labels), 6)
 
     def test_social_view_returns_only_social_rows(self):
         core.insert_articles([

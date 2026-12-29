@@ -12,11 +12,13 @@ import webbrowser
 from tkinter import ttk, messagebox
 
 import desk_core as core
+import platform_utils
 import qrcodegen
+import tray as tray_mod
 import video_core
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 BG = "#F4F6F9"
 CARD = "#FFFFFF"
@@ -114,6 +116,16 @@ class App:
         self._last_log_text = ""
         self._build_ui()
         self._sync_view_buttons()
+        # 系统托盘（Windows 原生；macOS/Linux 需 pystray，否则自动降级）
+        self.tray = tray_mod.TrayIcon(
+            self.root, title=f"AI 热点助手 v{APP_VERSION}",
+            icon_path=core.resource_path("app.ico"),
+            on_show=self.show_from_tray, on_collect=self.trigger_run,
+            on_report=self.trigger_report, on_quit=self.quit_app)
+        if self.tray.add():
+            core.log("系统托盘已启用", "关闭窗口会最小化到托盘，右键托盘图标可退出")
+        else:
+            core.log("系统托盘不可用", "关闭窗口将退回最小化到任务栏")
         core.init_db()
         self._push_job_running = False
         threading.Thread(target=self._scheduler, daemon=True).start()
@@ -161,6 +173,7 @@ class App:
         mfile.add_command(label="查看今日日报", command=lambda: self.view_report())
         mfile.add_command(label="立即推送一次日报（含定时采集，测试用）", command=self.trigger_full_push_test)
         mfile.add_separator()
+        mfile.add_command(label="最小化到系统托盘", command=self.hide_to_tray)
         mfile.add_command(label="退出软件", command=self.quit_app)
         menubar.add_cascade(label="文件", menu=mfile)
         mset = tk.Menu(menubar, tearoff=0)
@@ -234,22 +247,23 @@ class App:
         bar1 = tk.Frame(bar_box, bg=CARD)
         bar1.pack(fill="x", padx=16, pady=(12, 6))
         ttk.Button(bar1, text="＋ 添加公众号", command=lambda: self.add_mp_dialog(0)).pack(side="left")
-        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(3)).pack(side="left", padx=8)
+        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(4)).pack(side="left", padx=8)
         ttk.Button(bar1, text="抓取视频热点", command=self.trigger_video_hot).pack(side="left")
         ttk.Button(bar1, text="抓取社会热搜", command=self.trigger_social_hot).pack(side="left", padx=8)
+        ttk.Button(bar1, text="关键词订阅", command=self.keyword_dialog).pack(side="left")
         ttk.Separator(bar1, orient="vertical").pack(side="left", fill="y", padx=12, pady=2)
         ttk.Button(bar1, text="生成今日日报", command=self.trigger_report).pack(side="left")
         ttk.Button(bar1, text="查看日报", command=lambda: self.view_report()).pack(side="left", padx=8)
         ttk.Button(bar1, text="定时与推送设置", command=self.schedule_dialog).pack(side="left")
-        ttk.Button(bar1, text="打开数据目录", command=lambda: os.startfile(core.BASE)).pack(side="right")
+        ttk.Button(bar1, text="打开数据目录", command=lambda: platform_utils.open_path(core.BASE)).pack(side="right")
 
         bar2 = tk.Frame(bar_box, bg=CARD)
         bar2.pack(fill="x", padx=16, pady=(0, 12))
         self.v_filter = tk.StringVar(value="精选热点")
         self._view_buttons = []
         views = [("精选热点", "精选热点（AI筛选）"), ("社会热搜", "社会热搜新闻"),
-                 ("视频热点", "视频热点（热门视频/话题）"), ("公众号", "仅公众号文章"),
-                 ("全部", "全部文章（最新入库）")]
+                 ("视频热点", "视频热点（热门视频/话题）"), ("关键词", "关键词命中"),
+                 ("公众号", "仅公众号文章"), ("全部", "全部文章（最新入库）")]
         for text, value in views:
             b = tk.Button(bar2, text=text, bg=CARD, fg=MUTED, bd=0, relief="flat",
                           font=("Microsoft YaHei UI", 9, "bold"), padx=14, pady=6, cursor="hand2",
@@ -468,8 +482,7 @@ class App:
         self.refresh_ui()
         if core.get_cfg().get("push_local", True):
             try:
-                import winsound
-                winsound.MessageBeep(0x40)
+                platform_utils.beep()
             except Exception:
                 pass
             try:
@@ -501,6 +514,9 @@ class App:
         elif mode.startswith("视频热点"):
             where = f"WHERE source_type IN ({video_types})"
             params = core.VIDEO_TYPES
+        elif mode.startswith("关键词"):
+            where = "WHERE kw_hit IS NOT NULL AND kw_hit!=''"
+            params = ()
         else:
             where = ""
             params = ()
@@ -682,7 +698,7 @@ class App:
             sel = self.tree.selection()
             r = self.art_map.get(sel[0]) if sel else None
         if r and r[5]:
-            os.startfile(r[5])
+            platform_utils.open_path(r[5])
         else:
             messagebox.showinfo("提示", "请先选中一条热点")
 
@@ -707,6 +723,73 @@ class App:
 
     def trigger_run(self):
         self.run_bg(core.run_cycle, "用户点击「立即采集并分析」")
+
+    def keyword_dialog(self):
+        """关键词订阅管理：关注领域/话题，命中内容单独成组展示。"""
+        win = tk.Toplevel(self.root)
+        win.title("关键词订阅")
+        win.geometry("560x520")
+        win.minsize(520, 460)
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        self._dialog_icon(win)
+
+        tk.Label(win, text="关键词订阅", bg=CARD, fg=FG,
+                 font=("Microsoft YaHei UI", 13, "bold")).pack(anchor="w", padx=18, pady=(16, 2))
+        tk.Label(win, text="填写你关注的领域或话题（如：具身智能、芯片、机器人、苹果发布会）。\n"
+                            "采集时命中标题或摘要的内容会被单独标记，并出现在日报「关键词命中」区块。",
+                 bg=CARD, fg=MUTED, justify="left", wraplength=510).pack(anchor="w", padx=18, pady=(0, 10))
+
+        r_in = tk.Frame(win, bg=CARD)
+        r_in.pack(fill="x", padx=18)
+        e_kw = ttk.Entry(r_in, width=34)
+        e_kw.pack(side="left")
+        ttk.Button(r_in, text="添加", command=lambda: add_kw(e_kw.get().strip())).pack(side="left", padx=8)
+
+        lb_kw = tk.Listbox(win, font=FONT_MAIN, activestyle="none", bg="#FAFBFC", relief="flat",
+                           highlightthickness=1, highlightbackground=BORDER, bd=0)
+        lb_kw.pack(fill="both", expand=True, padx=18, pady=10)
+
+        lbl_stat = tk.Label(win, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9))
+        lbl_stat.pack(anchor="w", padx=18)
+
+        def refresh():
+            lb_kw.delete(0, "end")
+            stats = core.keyword_hit_stats()
+            for kw in core.get_keywords():
+                lb_kw.insert("end", f"{kw}　（命中 {stats.get(kw, 0)} 条）")
+            lbl_stat.configure(text=f"共 {len(core.get_keywords())} 个关键词，"
+                                    f"累计命中 {sum(stats.values())} 条内容")
+
+        def add_kw(text):
+            text = (text or "").strip()
+            if not text:
+                return
+            kws = core.get_keywords()
+            if text not in kws:
+                kws.append(text)
+                core.save_cfg({"keywords": kws})
+            e_kw.delete(0, "end")
+            refresh()
+
+        def del_kw():
+            sel = lb_kw.curselection()
+            if not sel:
+                return
+            kws = core.get_keywords()
+            for i in reversed(sel):
+                if i < len(kws):
+                    kws.pop(i)
+            core.save_cfg({"keywords": kws})
+            refresh()
+
+        bar = tk.Frame(win, bg=CARD)
+        bar.pack(fill="x", padx=18, pady=(4, 14))
+        ttk.Button(bar, text="删除选中", command=del_kw).pack(side="left")
+        ttk.Button(bar, text="刷新统计", command=refresh).pack(side="left", padx=8)
+        ttk.Button(bar, text="查看命中内容", style="Accent.TButton",
+                   command=lambda: (win.destroy(), self.set_view("关键词命中"))).pack(side="right")
+        refresh()
 
     def trigger_social_hot(self):
         """抓取社会热搜新闻（微博/知乎/官媒等）并生成摘要。"""
@@ -920,7 +1003,7 @@ class App:
                         state["link_seq"] += 1
                         tag = f"link_{state['link_seq']}"
                         t.tag_configure(tag, foreground=ACCENT, underline=True)
-                        t.tag_bind(tag, "<Button-1>", lambda e, u=url: os.startfile(u))
+                        t.tag_bind(tag, "<Button-1>", lambda e, u=url: platform_utils.open_path(u))
                         t.tag_bind(tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
                         t.tag_bind(tag, "<Leave>", lambda e: t.configure(cursor=""))
                         t.insert("end", m.group(1), line_tag + (tag,))
@@ -964,7 +1047,7 @@ class App:
         ttk.Button(bar, text="加载", command=load_d).pack(side="left", padx=4)
         ttk.Button(bar, text="重新生成今日", command=regen).pack(side="left", padx=4)
         ttk.Button(bar, text="复制 Markdown", command=copy_md).pack(side="right")
-        ttk.Button(bar, text="打开所在目录", command=lambda: os.startfile(core.REPORT_DIR)).pack(side="right", padx=6)
+        ttk.Button(bar, text="打开所在目录", command=lambda: platform_utils.open_path(core.REPORT_DIR)).pack(side="right", padx=6)
         render_md(open(p, encoding="utf-8").read())
 
     # ---------------- 添加公众号（多页签） ----------------
@@ -1369,6 +1452,106 @@ class App:
         ttk.Button(lb1, text="解析并添加", style="Accent.TButton", command=run_link_parse).pack(side="left")
         ttk.Button(lb1, text="清空输入", style="Soft.TButton", command=lambda: t_links.delete("1.0", "end")).pack(side="left", padx=8)
 
+        # ===== Tab 3: 搜索公众号（多通道） =====
+        tab_search = tk.Frame(nb, bg=CARD)
+        nb.add(tab_search, text="  搜索公众号（多通道）  ")
+        tk.Label(tab_search, text="按名称搜索公众号：同时查询「已订阅列表」「微信读书书架」「搜狗微信」",
+                 bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 4))
+        tk.Label(tab_search, text="也可以直接粘贴公众号主页链接（mp.weixin.qq.com/mp/profile_ext?action=home&__biz=...），"
+                                  "软件会自动解析出公众号 ID 并添加。",
+                 bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 8))
+        r_s = tk.Frame(tab_search, bg=CARD)
+        r_s.pack(fill="x", padx=16)
+        e_sname = ttk.Entry(r_s, width=30)
+        e_sname.pack(side="left")
+        ttk.Button(r_s, text="搜索", style="Accent.TButton", command=lambda: do_search(e_sname.get().strip())).pack(side="left", padx=8)
+        ttk.Button(r_s, text="按主页链接添加", command=lambda: do_home(e_sname.get().strip())).pack(side="left")
+
+        lbl_sinfo = tk.Label(tab_search, text="", bg=CARD, fg=MUTED, justify="left", wraplength=920)
+        lbl_sinfo.pack(anchor="w", padx=16, pady=(6, 4))
+        tree_s = ttk.Treeview(tab_search, columns=("name", "id", "src", "wechat"), show="headings", height=8)
+        for cid, txt, w in (("name", "公众号名称", 260), ("id", "公众号 ID", 230),
+                            ("src", "来源通道", 130), ("wechat", "微信号", 140)):
+            tree_s.heading(cid, text=txt)
+            tree_s.column(cid, width=w, anchor="w")
+        tree_s.pack(fill="both", expand=True, padx=16, pady=4)
+        found_records = {}
+
+        def do_search(name):
+            if not name:
+                messagebox.showinfo("提示", "请输入公众号名称", parent=win)
+                return
+            lbl_sinfo.configure(text="正在搜索…", fg=MUTED)
+
+            def job():
+                results, errors = core.search_mp_by_name(name)
+
+                def show():
+                    tree_s.delete(*tree_s.get_children())
+                    found_records.clear()
+                    for r in results:
+                        rid = tree_s.insert("", "end", values=(r["name"], r["id"], r["source"], r.get("wechat_id", "")))
+                        found_records[rid] = r
+                    msg = f"共找到 {len(results)} 个结果"
+                    if errors:
+                        msg += "　（" + "；".join(errors[:2]) + "）"
+                    lbl_sinfo.configure(text=msg, fg=FG if results else RED)
+                ui_call(win, show)
+            threading.Thread(target=job, daemon=True).start()
+
+        def do_home(url):
+            if not url.startswith("http"):
+                messagebox.showinfo("提示", "请粘贴公众号主页链接（以 http 开头）", parent=win)
+                return
+
+            def job():
+                try:
+                    rec = core.parse_mp_home_url(url)
+                except Exception as e:
+                    ui_call(win, lambda: lbl_sinfo.configure(text=f"解析失败：{str(e)[:90]}", fg=RED))
+                    return
+
+                def show():
+                    n = core.add_mp_records([{"id": rec["id"], "name": rec["name"], "tier": core.guess_tier(rec["name"])}])
+                    tree_s.delete(*tree_s.get_children())
+                    found_records.clear()
+                    rid = tree_s.insert("", "end", values=(rec["name"], rec["id"], "主页链接", ""))
+                    found_records[rid] = rec
+                    lbl_sinfo.configure(text=f"已解析并添加：{rec['name']}（{rec['id']}），新增 {n} 条", fg=GREEN)
+                ui_call(win, show)
+            threading.Thread(target=job, daemon=True).start()
+
+        def add_found():
+            sel = tree_s.selection()
+            if not sel:
+                messagebox.showinfo("提示", "请先选中要添加的公众号", parent=win)
+                return
+            recs = []
+            for i in sel:
+                r = found_records.get(sel[i])
+                if not r:
+                    continue
+                if r["id"].startswith("sogou:"):
+                    messagebox.showinfo(
+                        "需要手动添加",
+                        f"「{r['name']}」来自搜狗微信（微信号：{r.get('wechat_id') or '未知'}）。\n"
+                        "搜狗只提供名称与微信号，无法反查公众号 ID。\n"
+                        "请在微信「搜一搜」里用该微信号找到公众号，再回到「粘贴文章链接」页签添加。",
+                        parent=win)
+                    continue
+                recs.append({"id": r["id"], "name": r["name"], "tier": core.guess_tier(r["name"])})
+            if not recs:
+                return
+            n = core.add_mp_records(recs)
+            lbl_sinfo.configure(text=f"已添加 {len(recs)} 个公众号（新增 {n} 条）", fg=GREEN)
+            core.log("搜索添加公众号", f"{len(recs)} 个，新增 {n}")
+
+        bar_s = tk.Frame(tab_search, bg=CARD)
+        bar_s.pack(fill="x", padx=16, pady=(6, 12))
+        ttk.Button(bar_s, text="添加选中", style="Accent.TButton", command=add_found).pack(side="left")
+        tk.Label(bar_s, text="提示：搜狗通道只给名称与微信号，需在微信里搜微信号完成添加",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=12)
+
         # ===== Tab 2: 书架名称匹配 / 手动 ID =====
         tab_name = tk.Frame(nb, bg=CARD)
         nb.add(tab_name, text="  按名称匹配书架 / 手动ID  ")
@@ -1608,41 +1791,110 @@ class App:
 
     def api_dialog(self):
         win = tk.Toplevel(self.root)
-        win.title("API Key 与模型设置")
-        win.geometry("660x450")
+        win.title("模型设置")
+        win.geometry("720x660")
         win.transient(self.root)
+        win.configure(bg=CARD)
         cfg = core.get_cfg()
 
-        tk.Label(win, text="DeepSeek API Key（必填，用于 AI 筛选与中文摘要）：",
-                 font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 4))
-        r1 = tk.Frame(win)
-        r1.pack(fill="x", padx=16)
-        e_key = ttk.Entry(r1, width=58, show="*")
+        v_provider = tk.StringVar(value=cfg.get("llm_provider", "deepseek"))
+        tk.Label(win, text="模型来源（本地模型无需任何 API Key）：", bg=CARD, fg=FG,
+                 font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 6))
+        tk.Radiobutton(win, text="DeepSeek 云端（需要 API Key）", variable=v_provider, value="deepseek",
+                       bg=CARD, fg=FG, anchor="w", padx=16).pack(fill="x")
+        tk.Radiobutton(win, text="本地模型（Ollama / LM Studio / 任意 OpenAI 兼容端点，免 Key）",
+                       variable=v_provider, value="ollama", bg=CARD, fg=FG, anchor="w", padx=16).pack(fill="x", pady=(2, 8))
+
+        cloud = tk.Frame(win, bg=CARD)
+        cloud.pack(fill="x", padx=16)
+        tk.Label(cloud, text="DeepSeek API Key：", bg=CARD, fg=FG).pack(anchor="w")
+        r1 = tk.Frame(cloud, bg=CARD)
+        r1.pack(fill="x", pady=(2, 4))
+        e_key = ttk.Entry(r1, width=52, show="*")
         e_key.insert(0, cfg.get("deepseek_api_key", ""))
         e_key.pack(side="left")
         show_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(r1, text="显示", variable=show_var,
                         command=lambda: e_key.configure(show="" if show_var.get() else "*")).pack(side="left", padx=8)
-
-        tk.Label(win, text="接口地址 Base URL：").pack(anchor="w", padx=16, pady=(12, 4))
-        e_base = ttk.Entry(win, width=64)
+        r_base = tk.Frame(cloud, bg=CARD)
+        r_base.pack(fill="x", pady=(4, 2))
+        tk.Label(r_base, text="Base URL：", bg=CARD, fg=FG).pack(side="left")
+        e_base = ttk.Entry(r_base, width=44)
         e_base.insert(0, cfg.get("deepseek_base_url") or core.DEFAULT_CFG["deepseek_base_url"])
-        e_base.pack(anchor="w", padx=16)
-
-        r2 = tk.Frame(win)
-        r2.pack(fill="x", padx=16, pady=(12, 4))
-        tk.Label(r2, text="模型名称：").pack(side="left")
-        e_model = ttk.Entry(r2, width=22)
+        e_base.pack(side="left", padx=4)
+        r_mod = tk.Frame(cloud, bg=CARD)
+        r_mod.pack(fill="x", pady=(2, 4))
+        tk.Label(r_mod, text="模型名称：", bg=CARD, fg=FG).pack(side="left")
+        e_model = ttk.Entry(r_mod, width=22)
         e_model.insert(0, cfg.get("deepseek_model") or core.DEFAULT_CFG["deepseek_model"])
-        e_model.pack(side="left", padx=(4, 18))
-        tk.Label(r2, text="采集间隔（分钟）：").pack(side="left")
-        e_poll = ttk.Entry(r2, width=8)
+        e_model.pack(side="left", padx=4)
+        tk.Label(r_mod, text="采集间隔（分钟）：", bg=CARD, fg=FG).pack(side="left", padx=(16, 0))
+        e_poll = ttk.Entry(r_mod, width=8)
         e_poll.insert(0, str(cfg.get("poll_minutes", 30)))
         e_poll.pack(side="left", padx=4)
 
-        tk.Label(win, text="提示：模型填 deepseek-chat 或你的账号支持的型号（如 deepseek-flash）；\n"
-                          "接口兼容 OpenAI Chat Completions 格式。申请 Key：https://platform.deepseek.com",
-                 fg=MUTED, justify="left").pack(anchor="w", padx=16, pady=(12, 4))
+        local = tk.Frame(win, bg=CARD)
+        local.pack(fill="x", padx=16, pady=(8, 4))
+        tk.Label(local, text="本地服务地址：", bg=CARD, fg=FG).pack(anchor="w")
+        r_l1 = tk.Frame(local, bg=CARD)
+        r_l1.pack(fill="x", pady=(2, 4))
+        e_lbase = ttk.Entry(r_l1, width=40)
+        e_lbase.insert(0, cfg.get("local_base_url") or core.DEFAULT_CFG["local_base_url"])
+        e_lbase.pack(side="left", padx=(4, 8))
+        ttk.Button(r_l1, text="探测模型", command=lambda: probe_local()).pack(side="left")
+        ttk.Button(r_l1, text="测试连通", command=lambda: test_local()).pack(side="left", padx=8)
+        r_l2 = tk.Frame(local, bg=CARD)
+        r_l2.pack(fill="x", pady=(2, 4))
+        tk.Label(r_l2, text="本地模型：", bg=CARD, fg=FG).pack(side="left")
+        cb_local = ttk.Combobox(r_l2, width=34, state="normal")
+        cb_local.set(cfg.get("local_model", "") or "")
+        cb_local.pack(side="left", padx=4)
+        l_local = tk.Label(local, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
+                           justify="left", wraplength=660)
+        l_local.pack(anchor="w", pady=(2, 0))
+
+        def probe_local():
+            url = e_lbase.get().strip() or core.DEFAULT_CFG["local_base_url"]
+            l_local.configure(text="正在探测…", fg=MUTED)
+
+            def worker():
+                models, msg = core.detect_local_models(url)
+                def show():
+                    if models:
+                        cb_local["values"] = models
+                        if not cb_local.get().strip():
+                            cb_local.set(models[0])
+                        l_local.configure(text=msg + "：" + "、".join(models[:6]), fg=GREEN)
+                    else:
+                        l_local.configure(text=msg, fg=RED)
+                self.root.after(0, show)
+            threading.Thread(target=worker, daemon=True).start()
+
+        def test_local():
+            url = e_lbase.get().strip() or core.DEFAULT_CFG["local_base_url"]
+            model = cb_local.get().strip()
+            if not model:
+                messagebox.showinfo("提示", "请先探测并选择本地模型", parent=win)
+                return
+            l_local.configure(text="正在测试本地模型…", fg=MUTED)
+
+            def worker():
+                try:
+                    saved = dict(core.get_cfg())
+                    saved.update({"llm_provider": "ollama", "local_base_url": url, "local_model": model})
+                    core.save_cfg(saved)
+                    text = core._llm_chat("只回复两个字：可用", max_tokens=32)
+                    ok = bool(text and "可用" in text)
+                    msg = f"本地模型 {model} 调用成功" if ok else (
+                        f"已连通但返回异常：{str(text)[:60]}" if text else "调用失败，请检查模型名与服务地址")
+                except Exception as e:
+                    ok, msg = False, f"调用失败：{str(e)[:80]}"
+                self.root.after(0, lambda: l_local.configure(text=msg, fg=GREEN if ok else RED))
+            threading.Thread(target=worker, daemon=True).start()
+
+        tk.Label(win, text="提示：本地模型需先安装 Ollama 并执行 ollama pull <模型>（如 qwen2.5:7b）；\n"
+                           "DeepSeek 申请 Key：https://platform.deepseek.com",
+                 bg=CARD, fg=MUTED, justify="left").pack(anchor="w", padx=16, pady=(10, 4))
 
         def save():
             try:
@@ -1650,39 +1902,37 @@ class App:
             except ValueError:
                 messagebox.showerror("输入有误", "采集间隔必须是整数分钟（最小 5）", parent=win)
                 return
+            provider = v_provider.get()
             core.save_cfg({
+                "llm_provider": provider,
                 "deepseek_api_key": e_key.get().strip(),
                 "deepseek_base_url": e_base.get().strip() or core.DEFAULT_CFG["deepseek_base_url"],
                 "deepseek_model": e_model.get().strip() or core.DEFAULT_CFG["deepseek_model"],
+                "local_base_url": e_lbase.get().strip() or core.DEFAULT_CFG["local_base_url"],
+                "local_model": cb_local.get().strip(),
                 "poll_minutes": poll,
             })
-            core.log("API 设置已保存", f"模型 {e_model.get().strip()}，间隔 {poll} 分钟")
+            used = cb_local.get().strip() if provider != "deepseek" else e_model.get().strip()
+            core.log("模型设置已保存", f"来源 {provider}｜模型 {used}")
             win.destroy()
-            messagebox.showinfo("已保存", "API 设置已保存，下一轮采集生效。")
+            messagebox.showinfo("已保存", "模型设置已保存，下一轮采集生效。")
 
         ttk.Button(win, text="保存设置", style="Accent.TButton", command=save).pack(pady=14)
 
     def _get_autostart(self):
+        """是否已开启开机自启（跨平台）。"""
         try:
-            import winreg
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as k:
-                val, _ = winreg.QueryValueEx(k, "AIHotDesk")
-                return bool(val)
+            return platform_utils.autostart_enabled()
         except Exception:
             return False
 
     def _set_autostart(self, enabled):
-        import winreg
+        """开关开机自启（跨平台：Windows 注册表 / macOS launchd / Linux autostart）。"""
         target_exe = sys.executable if getattr(sys, "frozen", False) else os.path.join(core.BASE, "AI热点助手.exe")
-        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as k:
-            if enabled:
-                winreg.SetValueEx(k, "AIHotDesk", 0, winreg.REG_SZ, f'"{target_exe}"')
-            else:
-                try:
-                    winreg.DeleteValue(k, "AIHotDesk")
-                except FileNotFoundError:
-                    pass
+        if enabled:
+            platform_utils.autostart_enable(target_exe)
+        else:
+            platform_utils.autostart_disable()
         return target_exe
 
     def schedule_dialog(self):
@@ -1896,13 +2146,40 @@ class App:
 
     # ---------------- 关闭与退出 ----------------
     def on_close(self):
+        """关闭窗口：优先最小化到系统托盘；托盘不可用时才退回任务栏。"""
+        if getattr(self, "tray", None) is not None and self.tray.available:
+            self.hide_to_tray()
+            return
         ok = messagebox.askyesno("关闭窗口", "是否最小化到后台继续采集？\n\n选「是」：最小化到任务栏持续运行（推荐）\n选「否」：退出软件（停止采集）")
         if ok:
             self.root.iconify()
         else:
             self.quit_app()
 
+    def hide_to_tray(self):
+        """隐藏主窗口到系统托盘（继续在后台采集与定时推送）。"""
+        try:
+            self.root.withdraw()
+            if getattr(self, "tray", None):
+                self.tray.notify("AI 热点助手", "已最小化到托盘，后台继续运行")
+        except Exception:
+            pass
+
+    def show_from_tray(self):
+        """从托盘恢复主窗口。"""
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
     def quit_app(self):
+        try:
+            if getattr(self, "tray", None):
+                self.tray.remove()
+        except Exception:
+            pass
         self.root.destroy()
 
 

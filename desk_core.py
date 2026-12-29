@@ -21,12 +21,20 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
+import platform_utils
+
 
 def _app_dir():
-    """exe 运行时取 exe 所在目录；源码运行时取脚本所在目录。"""
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+    """数据目录：Windows 用 exe/源码同级目录；macOS/Linux 用用户数据目录。
+
+    macOS 的 .app 包内目录不可写，Linux 的 AppImage 挂载目录也是只读，
+    因此非 Windows 平台统一放到用户目录下。
+    """
+    if platform_utils.IS_WINDOWS:
+        if getattr(sys, "frozen", False):
+            return os.path.dirname(os.path.abspath(sys.executable))
+        return os.path.dirname(os.path.abspath(__file__))
+    return platform_utils.default_data_dir()
 
 
 BASE = os.environ.get("AIHOT_DESK_HOME") or _app_dir()
@@ -74,6 +82,11 @@ DEFAULT_CFG = {
     "vision_base_url": "",         # 可选：OpenAI 兼容多模态接口地址（用于「看画面」解读视频封面）
     "vision_api_key": "",
     "vision_model": "",
+    "llm_provider": "deepseek",    # deepseek / ollama / local（本地模型免 API Key）
+    "local_base_url": "http://127.0.0.1:11434/v1",
+    "local_model": "",
+    "keywords": [],                 # 关键词订阅：关注的领域/话题，命中后单独成组
+    "keyword_enabled": True,
 }
 
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -176,7 +189,8 @@ def init_db():
         pass
     # 视频热点相关字段：封面、UP主、时长、平台热度
     for col, decl in (("cover", "TEXT"), ("author", "TEXT"),
-                      ("duration_sec", "INTEGER DEFAULT 0"), ("heat", "INTEGER DEFAULT 0")):
+                      ("duration_sec", "INTEGER DEFAULT 0"), ("heat", "INTEGER DEFAULT 0"),
+                      ("kw_hit", "TEXT")):
         try:
             conn.execute(f"ALTER TABLE articles ADD COLUMN {col} {decl}")
         except Exception:
@@ -437,15 +451,17 @@ def insert_articles(items):
     now_iso = now_cst().isoformat(timespec="seconds")
     for a in items:
         try:
+            kw_hit = ",".join(match_keywords(f"{a.get('title', '')} {a.get('summary', '')} {a.get('body', '')}"))
             cur = conn.execute("""INSERT OR IGNORE INTO articles
                 (id,source,source_type,title,url,published,summary,body,created_at,collected_at,
-                 cover,author,duration_sec,heat)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 cover,author,duration_sec,heat,kw_hit,selected)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (a["id"], a["source"], a["source_type"], a["title"], a["url"],
                  a["published"], a.get("summary") or a.get("title") or "（无简介）",
                  a["body"], a["created_at"], now_iso,
                  a.get("cover", ""), a.get("author", ""),
-                 int(a.get("duration_sec", 0) or 0), int(a.get("heat", 0) or 0)))
+                 int(a.get("duration_sec", 0) or 0), int(a.get("heat", 0) or 0),
+                 kw_hit, 1 if kw_hit else 0))
             n += max(0, cur.rowcount)
         except Exception:
             pass
@@ -454,31 +470,85 @@ def insert_articles(items):
     return n
 
 
-def _deepseek_chat(prompt, max_tokens=700, temperature=0.2, tries=3):
-    """调用 DeepSeek（OpenAI 兼容）并返回文本。
+def _local_opener():
+    """本地模型端点直连（避免本机代理把 127.0.0.1 请求劫持走）。"""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def detect_local_models(base_url=None):
+    """探测本地模型列表（兼容 Ollama 原生 /api/tags 与 OpenAI 兼容 /v1/models）。返回 (models, msg)。"""
+    base = (base_url or get_cfg().get("local_base_url") or "http://127.0.0.1:11434/v1").rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    models = []
+    # 1) OpenAI 兼容 /models
+    try:
+        req = urllib.request.Request(base + "/models", headers={"Accept": "application/json"})
+        with _local_opener().open(req, timeout=6) as r:
+            data = json.loads(r.read().decode("utf-8", errors="ignore"))
+        for m in (data.get("data") or []):
+            mid = m.get("id")
+            if mid:
+                models.append(mid)
+    except Exception:
+        pass
+    # 2) Ollama 原生 /api/tags
+    if not models:
+        try:
+            req = urllib.request.Request(root + "/api/tags", headers={"Accept": "application/json"})
+            with _local_opener().open(req, timeout=6) as r:
+                data = json.loads(r.read().decode("utf-8", errors="ignore"))
+            for m in (data.get("models") or []):
+                name = m.get("name") or m.get("model")
+                if name:
+                    models.append(name)
+        except Exception:
+            pass
+    if models:
+        return models, f"发现 {len(models)} 个本地模型"
+    return [], "未发现本地模型（请确认 Ollama / LM Studio 已启动并已 ollama pull 下载模型）"
+
+
+def _llm_endpoint():
+    """返回 (url, model, api_key, is_local)，按配置的模型来源选择。"""
+    cfg = get_cfg()
+    provider = (cfg.get("llm_provider") or "deepseek").lower()
+    if provider in ("ollama", "local", "local_openai"):
+        base = (cfg.get("local_base_url") or "http://127.0.0.1:11434/v1").rstrip("/")
+        model = (cfg.get("local_model") or "").strip()
+        return base + "/chat/completions", model, "local", True
+    base_url = cfg.get("deepseek_base_url") or DEFAULT_CFG["deepseek_base_url"]
+    return (base_url.rstrip("/") + "/chat/completions",
+            cfg.get("deepseek_model") or DEFAULT_CFG["deepseek_model"],
+            cfg.get("deepseek_api_key", ""), False)
+
+
+def _llm_chat(prompt, max_tokens=700, temperature=0.2, tries=3):
+    """调用配置的模型来源（DeepSeek 云端或本地模型）并返回文本。
 
     针对实测到的两类抖动做加固：
-    - 偶发读超时（45s 偏紧）→ 超时放宽到 90s，并做指数退避重试；
+    - 偶发读超时 → 超时放宽到 90s，并做指数退避重试；
     - 429 限流 / 5xx 临时故障 → 退避后重试，避免整批条目因一次抖动全失败。
     """
-    cfg = get_cfg()
-    key = cfg.get("deepseek_api_key", "")
-    if not key:
+    url, model, key, is_local = _llm_endpoint()
+    if not model:
+        log("模型未配置", "请在「API Key 与模型设置」里选择模型来源并填写模型名")
         return None
     body = json.dumps({
-        "model": cfg.get("deepseek_model") or DEFAULT_CFG["deepseek_model"],
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "temperature": temperature,
     }).encode("utf-8")
-    base_url = cfg.get("deepseek_base_url") or DEFAULT_CFG["deepseek_base_url"]
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    opener = _local_opener() if is_local else urllib.request.build_opener()
+    timeout = 300 if is_local else 90  # 本地模型首次要加载进 GPU，冷启动可能上百秒
     last_err = ""
     for attempt in range(tries):
-        req = urllib.request.Request(
-            base_url.rstrip("/") + "/chat/completions", data=body,
-            headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        req = urllib.request.Request(url, data=body, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 d = json.loads(resp.read().decode("utf-8"))
             return (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
         except urllib.error.HTTPError as e:
@@ -493,10 +563,15 @@ def _deepseek_chat(prompt, max_tokens=700, temperature=0.2, tries=3):
     return None
 
 
+# 兼容旧调用名
+_deepseek_chat = _llm_chat
+
+
 def analyze_one(art):
     cfg = get_cfg()
-    key = cfg.get("deepseek_api_key", "")
-    if not key:
+    if (cfg.get("llm_provider") or "deepseek").lower() in ("deepseek",) and not cfg.get("deepseek_api_key"):
+        return None
+    if not (cfg.get("llm_provider") or "deepseek").lower() in ("deepseek",) and not (cfg.get("local_model") or "").strip():
         return None
     prompt = (
         "你是资深 AI 行业资讯编辑。请判断下面这条资讯是否以 AI/大模型/机器人/芯片算力/智能科技为核心主题，"
@@ -530,8 +605,8 @@ def analyze_pending(limit=40):
     conn.close()
     if not rows:
         return 0, 0
-    if not get_cfg().get("deepseek_api_key"):
-        log("未配置 API Key，跳过 AI 打分（已正常入库文章，可在「API Key 设置」填写）")
+    if not get_cfg().get("deepseek_api_key") and (get_cfg().get("llm_provider") or "deepseek").lower() == "deepseek":
+        log("未配置 API Key，跳过 AI 打分（已正常入库文章，可在「API Key 设置」填写或改用本地模型）")
         return 0, 0
     done = 0
     selected = 0
@@ -550,7 +625,9 @@ def analyze_pending(limit=40):
                 continue
             conn = sqlite3.connect(DB_PATH, timeout=30)
             is_sel = 1 if (res["ai_related"] and res["score"] >= 6) else 0
-            conn.execute("UPDATE articles SET score=?, ai_related=?, selected=?, analyzed=1, summary=? WHERE id=?",
+            conn.execute("UPDATE articles SET score=?, ai_related=?, "
+                         "selected=CASE WHEN (kw_hit IS NOT NULL AND kw_hit!='') THEN 1 ELSE ? END, "
+                         "analyzed=1, summary=? WHERE id=?",
                          (res["score"], 1 if res["ai_related"] else 0, is_sel,
                           res["summary_zh"] or conn.execute("SELECT summary FROM articles WHERE id=?", (aid,)).fetchone()[0],
                           aid))
@@ -575,6 +652,201 @@ def collect_video_hot(limit=None):
     news = sum(1 for i in items if i["source_type"] == "hot_news")
     log("视频热点采集完成", f"视频 {vids} 条 · 话题 {topics} 条 · 热点新闻 {news} 条，新增 {n} 条")
     return n
+
+
+def _sogou_mp_search(name):
+    """搜狗微信「公众号」搜索（尽力而为）：返回 [{name, wechat_id, source}]。
+
+    搜狗有较强的反爬与频率限制，失败或返回空时调用方应静默跳过。
+    """
+    url = "https://weixin.sogou.com/weixin?" + urllib.parse.urlencode({"type": 1, "query": name})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml",
+        "Referer": "https://weixin.sogou.com/"})
+    with opener.open(req, timeout=15) as r:
+        raw = r.read()
+    if not raw:
+        return []
+    html = raw.decode("utf-8", errors="ignore")
+    out = []
+    for block in re.findall(r'<li[^>]*id="sogou_vr_11002601_box_\d+".*?</li>', html, re.S):
+        m = re.search(r"<h3>\s*<a[^>]*>(.*?)</a>", block, re.S)
+        if not m:
+            continue
+        title = strip_tags(m.group(1)).strip()
+        wm = re.search(r'微信号[:：]\s*([^<\s]+)', block)
+        out.append({"name": title, "wechat_id": wm.group(1).strip() if wm else "", "source": "搜狗微信"})
+    return out
+
+
+def search_mp_by_name(name):
+    """按名称搜索公众号：本地已订阅 + 微信读书书架 + 搜狗微信（尽力而为）。
+
+    返回 (results, errors)；results 每项 {id, name, tier, source, wechat_id}。
+    """
+    name = (name or "").strip()
+    if not name:
+        return [], []
+    results = []
+    seen = set()
+    errors = []
+
+    def add(mid, nm, tier, source, wechat_id=""):
+        if not nm or mid in seen:
+            return
+        seen.add(mid)
+        results.append({"id": mid, "name": nm, "tier": tier or guess_tier(nm),
+                        "source": source, "wechat_id": wechat_id})
+
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        rows = conn.execute("SELECT id,name,tier FROM mps").fetchall()
+        conn.close()
+        for mid, nm, tier in rows:
+            if name.lower() in (nm or "").lower() or (nm or "").lower() in name.lower():
+                add(mid, nm, tier, "已订阅")
+    except Exception as e:
+        errors.append("本地列表读取失败：" + str(e)[:60])
+
+    try:
+        for x in weread_shelf_mps(force=True):
+            nm = x.get("name") or ""
+            if name.lower() in nm.lower() or nm.lower() in name.lower():
+                add(x["id"], nm, "", "微信读书书架")
+    except Exception as e:
+        errors.append("书架读取失败（可能 Cookie 过期）：" + str(e)[:60])
+
+    try:
+        for x in _sogou_mp_search(name):
+            add("sogou:" + (x.get("wechat_id") or x["name"]), x["name"], "", "搜狗微信", x.get("wechat_id", ""))
+    except Exception as e:
+        errors.append("搜狗微信暂不可用（反爬限制）：" + str(e)[:50])
+    return results, errors
+
+
+def parse_mp_home_url(url):
+    """解析公众号主页 / 历史文章链接，得到公众号 ID 与名称。
+
+    公众号主页形如 https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=xxx
+    从页面里的 var biz 取 __biz 原始值，base64 解码即公众号数字 ID。
+    """
+    url = (url or "").strip()
+    if not url.startswith("http"):
+        raise ValueError("请输入以 http 开头的公众号主页或文章链接")
+    biz = ""
+    qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+    if qs.get("__biz"):
+        biz = qs["__biz"][0]
+    if not biz:
+        try:
+            _, raw = http_get(url, headers={"User-Agent": UA}, timeout=18)
+            html = raw.decode("utf-8", errors="ignore")
+            m = re.search(r'var\s+biz\s*=\s*["\']([^"\']+)["\']', html)
+            if m:
+                biz = m.group(1)
+        except Exception:
+            pass
+    if not biz:
+        raise ValueError("未能从链接中解析出 __biz（请用「历史消息」页面链接）")
+    num = _decode_biz(biz)
+    if not num:
+        raise ValueError("__biz 解析失败，可能不是公众号主页链接")
+    mp_id = "MP_WXS_" + num
+    name = ""
+    try:
+        _, raw = http_get("https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id}),
+                          weread_headers(), timeout=12)
+        name = (json.loads(raw.decode("utf-8", "ignore")) or {}).get("name") or ""
+    except Exception:
+        name = ""
+    return {"id": mp_id, "name": name or ("公众号_" + num), "biz": biz,
+            "home": f"https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz={biz}"}
+
+
+def get_keywords():
+    """返回关键词订阅列表（去空、去重）。"""
+    cfg = get_cfg()
+    kws = cfg.get("keywords") or []
+    if isinstance(kws, str):
+        kws = [k for k in re.split(r"[,，\n;；]", kws) if k.strip()]
+    out = []
+    for k in kws:
+        k = str(k).strip()
+        if k and k not in out:
+            out.append(k)
+    return out
+
+
+def match_keywords(text):
+    """在文本里匹配关键词订阅，返回命中的关键词列表。"""
+    if not get_cfg().get("keyword_enabled", True):
+        return []
+    txt = (text or "").lower()
+    if not txt:
+        return []
+    hits = []
+    for kw in get_keywords():
+        if kw.lower() in txt:
+            hits.append(kw)
+    return hits
+
+
+def keyword_hit_stats():
+    """统计每个关键词命中的条目数。"""
+    stats = {}
+    kws = get_keywords()
+    if not kws:
+        return stats
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        rows = conn.execute("SELECT kw_hit FROM articles WHERE kw_hit IS NOT NULL AND kw_hit!=''").fetchall()
+        conn.close()
+    except Exception:
+        return stats
+    for (raw,) in rows:
+        for kw in str(raw).split(","):
+            kw = kw.strip()
+            if kw:
+                stats[kw] = stats.get(kw, 0) + 1
+    return {kw: stats.get(kw, 0) for kw in kws}
+
+
+def _report_keyword_section(date_str, is_today):
+    """日报中的「关键词命中」区块。"""
+    kws = get_keywords()
+    if not kws:
+        return []
+    try:
+        conn = sqlite3.connect(DB_PATH, timeout=30)
+        if is_today:
+            since = (now_cst() - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%S")
+            rows = conn.execute(
+                "SELECT source,title,url,summary,kw_hit,score FROM articles "
+                "WHERE kw_hit IS NOT NULL AND kw_hit!='' AND COALESCE(collected_at, created_at)>=? "
+                "ORDER BY collected_at DESC LIMIT 15", (since,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT source,title,url,summary,kw_hit,score FROM articles "
+                "WHERE kw_hit IS NOT NULL AND kw_hit!='' "
+                "AND substr(COALESCE(collected_at, created_at),1,10)=? "
+                "ORDER BY collected_at DESC LIMIT 15", (date_str,)).fetchall()
+        conn.close()
+    except Exception as e:
+        log("关键词区块生成失败", str(e)[:100])
+        return []
+    if not rows:
+        return []
+    out = ["## 关键词命中", ""]
+    for src, title, url, summary, kw_hit, score in rows:
+        t = html_mod.unescape(title or "").replace("[", "（").replace("]", "）")
+        out.append(f"- [{t}]({url})　`{kw_hit}` · {src}")
+        brief = _short_brief(summary, 90)
+        if brief:
+            out.append(f"  {brief}")
+    out.append("")
+    return out
 
 
 def collect_social_news(limit=None):
@@ -635,8 +907,10 @@ def _vision_describe(cover_url, title, desc):
 def analyze_video_one(art):
     """为一条视频/话题/社会热搜生成摘要与相关度，返回 dict。"""
     cfg = get_cfg()
-    key = cfg.get("deepseek_api_key", "")
-    if not key:
+    provider = (cfg.get("llm_provider") or "deepseek").lower()
+    if provider == "deepseek" and not cfg.get("deepseek_api_key"):
+        return None
+    if provider != "deepseek" and not (cfg.get("local_model") or "").strip():
         return None
     is_social = art.get("source_type") == "social"
     if is_social:
@@ -688,13 +962,15 @@ def _analyze_rows(rows, label="条目"):
     """对一批条目生成摘要（失败重试一次，再失败用原始简介兜底）。返回 (完成数, AI相关数)。"""
     if not rows:
         return 0, 0
-    if not get_cfg().get("deepseek_api_key"):
+    if not get_cfg().get("deepseek_api_key") and (get_cfg().get("llm_provider") or "deepseek").lower() == "deepseek":
         log(f"未配置 API Key，跳过{label}摘要生成")
         return 0, 0
     meta = {r[0]: r for r in rows}
     done = 0
     hits = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+    is_local = (get_cfg().get("llm_provider") or "deepseek").lower() != "deepseek"
+    workers = 2 if is_local else 3  # 本地模型显存有限，并发降一档
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {}
         for r in rows:
             art = {"id": r[0], "source": r[1], "source_type": r[2], "title": r[3],
@@ -723,7 +999,9 @@ def _analyze_rows(rows, label="条目"):
                 done += 1
             else:
                 conn.execute(
-                    "UPDATE articles SET score=?, ai_related=?, analyzed=1, summary=? WHERE id=?",
+                    "UPDATE articles SET score=?, ai_related=?, "
+                    "selected=CASE WHEN (kw_hit IS NOT NULL AND kw_hit!='') THEN 1 ELSE selected END, "
+                    "analyzed=1, summary=? WHERE id=?",
                     (res["score"], 1 if res["ai_related"] else 0, res["summary_zh"], aid))
                 done += 1
                 hits += 1 if res["ai_related"] else 0
@@ -1006,6 +1284,7 @@ def make_daily_report(date_str=None):
         lines += _report_video_section(date_str, is_today)
     if get_cfg().get("social_hot_rss", True):
         lines += _report_social_section(date_str, is_today)
+    lines += _report_keyword_section(date_str, is_today)
     path = os.path.join(REPORT_DIR, f"{date_str}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
