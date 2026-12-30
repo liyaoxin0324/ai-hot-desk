@@ -678,6 +678,44 @@ def weekly_report_text(db_path=None, days=7, now=None, top_articles=10):
             lines.append(f"- {link}　`{r['score']}` · {_md_escape(r['source'])}")
     else:
         lines.append("（本周无已评分文章）")
+    # v1.6.4 使用不到一周/数据不足：补近 7 天社会热点，与日报同格式条目
+    covered = sum(1 for d in stats["daily"] if d["count"] > 0)
+    if covered < days or stats["total"] < 20:
+        lines += ["", "## 近 7 天社会热点（数据补齐）", "",
+                  f"> 本地数据覆盖 {covered} 天（不足一周），以下用最近 7 天社会热点补齐周报。", ""]
+        social = []
+        conn = _connect(db_path)
+        try:
+            cols = _columns(conn, "articles")
+            if cols and "source_type" in cols:
+                date_expr = _date_expr(cols)
+                heat_expr = "heat" if "heat" in cols else "0"
+                social = conn.execute(
+                    "SELECT title, url, source, score FROM articles"
+                    f" WHERE source_type IN ('social','hot_news','video_topic')"
+                    f" AND substr({date_expr},1,10) >= ?"
+                    f" AND substr({date_expr},1,10) < ?"
+                    f" ORDER BY {heat_expr} DESC, score DESC LIMIT 20",
+                    (start.isoformat(), end_excl.isoformat())).fetchall()
+                if not social:  # 近7天无社会热点，退到最近收录并标注
+                    social = conn.execute(
+                        "SELECT title, url, source, score FROM articles"
+                        " WHERE source_type IN ('social','hot_news','video_topic')"
+                        f" ORDER BY {date_expr} DESC LIMIT 20").fetchall()
+                    if social:
+                        lines.append("> 近 7 天暂无社会热点，以下为最近收录的社会热点。")
+                        lines.append("")
+        finally:
+            conn.close()
+        if social:
+            for r in social:
+                title = _md_escape(r["title"]) or "（无标题）"
+                link = f"[{title}]({r['url']})" if r["url"] else title
+                score = f"`{r['score']}` · " if r["score"] else ""
+                lines.append(f"- {link}　{score}{_md_escape(r['source'])}")
+                lines.append("   社会热点 · 近7天补齐")
+        else:
+            lines.append("（暂无社会热点数据，先点「抓取社会热搜」采集）")
     lines.append("")
     return "\n".join(lines)
 

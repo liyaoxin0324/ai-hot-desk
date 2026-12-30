@@ -28,10 +28,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
+import zlib
 from pathlib import Path
 
 try:
@@ -391,53 +394,285 @@ def find_browser_for_pdf(which=None):
     return None
 
 
-def build_pdf_command(browser, html_path, pdf_path):
+DEFAULT_VIRTUAL_TIME_BUDGET_MS = 10000
+
+
+def build_pdf_command(browser, html_path, pdf_path, profile_dir=None,
+                      virtual_time_budget_ms=DEFAULT_VIRTUAL_TIME_BUDGET_MS,
+                      **kwargs):
     """构造 Edge/Chrome headless --print-to-pdf 命令列表（不执行）。
 
     HTML 用 file:// URI 传入（兼容中文/空格路径）；--no-pdf-header-footer
     去掉浏览器默认页眉页脚（日期/URL），报告自带标题。
+
+    profile_dir（别名 profile / user_data_dir）：独立的 --user-data-dir。
+    必须给：不给时 headless 请求会被用户已打开的 Edge 实例接管——进程
+    立刻返回、PDF 迟迟不写或只写一半（截断的常见根源）。独立临时
+    profile 保证这次打印是全新实例、进程退出即文件写完。
+    virtual_time_budget_ms：--virtual-time-budget，等页面渲染/字体布局
+    稳定后再打印，避免长日报还没排完版就出纸；传 0/None 可关闭。
     """
+    if profile_dir is None:
+        profile_dir = kwargs.pop("profile", None) or kwargs.pop(
+            "user_data_dir", None)
+    else:
+        kwargs.pop("profile", None)
+        kwargs.pop("user_data_dir", None)
+    if kwargs:
+        raise TypeError("未知参数: " + ", ".join(sorted(kwargs)))
     html_uri = Path(os.path.abspath(str(html_path))).as_uri()
-    return [str(browser), "--headless", "--disable-gpu",
-            "--no-pdf-header-footer",
-            f"--print-to-pdf={os.path.abspath(str(pdf_path))}",
-            html_uri]
+    command = [str(browser), "--headless", "--disable-gpu",
+               "--no-first-run", "--no-default-browser-check",
+               "--disable-extensions", "--no-pdf-header-footer"]
+    if profile_dir:
+        command.append(
+            f"--user-data-dir={os.path.abspath(str(profile_dir))}")
+    if virtual_time_budget_ms:
+        command.append("--run-all-compositor-stages-before-draw")
+        command.append(
+            f"--virtual-time-budget={int(virtual_time_budget_ms)}")
+    command.append(f"--print-to-pdf={os.path.abspath(str(pdf_path))}")
+    command.append(html_uri)
+    return command
+
+
+# ---------- PDF 完整性校验（防截断） ----------
+
+_PAGE_OBJ_RE = re.compile(rb"/Type\s*/Page(?![s\w])")
+_PAGES_COUNT_RES = (
+    re.compile(rb"/Type\s*/Pages\b.{0,300}?/Count\s+(\d+)", re.DOTALL),
+    re.compile(rb"/Count\s+(\d+).{0,300}?/Type\s*/Pages\b", re.DOTALL),
+)
+_STREAM_RE = re.compile(rb"stream\r?\n(.*?)endstream", re.DOTALL)
+
+
+def _pdf_page_count_in_blob(blob):
+    """单个字节块（原文或一段解压后的流）里的页数证据，取较大者。"""
+    page_objs = len(_PAGE_OBJ_RE.findall(blob))
+    counts = [int(m.group(1)) for pat in _PAGES_COUNT_RES
+              for m in pat.finditer(blob)]
+    return max([page_objs] + counts)
+
+
+def count_pdf_pages(data):
+    """从 PDF 字节估算页数，解析不到返回 0（不依赖第三方库）。
+
+    证据两类：/Type /Page 页面对象个数、/Type /Pages 树的 /Count。
+    Edge/Chrome（Skia）会把对象字典放进 FlateDecode 压缩流，故原文
+    之外再逐段尝试 zlib 解压 stream 后查找；各块分别计数取最大值，
+    避免原文与解压结果重复计数。
+    """
+    if not data:
+        return 0
+    blobs = [data]
+    for m in _STREAM_RE.finditer(data):
+        raw = m.group(1).rstrip(b"\r\n")
+        for candidate in (raw, m.group(1)):
+            try:
+                blobs.append(zlib.decompress(candidate))
+            except zlib.error:
+                continue
+            break
+    best = max(_pdf_page_count_in_blob(b) for b in blobs)
+    if best == 0:
+        # 兜底证据：每页通常带 /MediaBox（可能继承自 Pages 节点，
+        # 故仅在其它证据全无时用，避免多算）
+        best = max(len(re.findall(rb"/MediaBox\s*\[", b)) for b in blobs)
+    return best
+
+
+def validate_pdf_file(pdf_path):
+    """校验 PDF 是否完整，返回 {ok, pages, size, error}。
+
+    完整标准：文件存在非空、以 %PDF- 开头、尾部有 startxref 与 %%EOF
+    （截断文件通常缺尾）、能解析出至少 1 页。error 为中文原因，ok 时
+    为 None。只读文件，不抛异常。
+    """
+    result = {"ok": False, "pages": 0, "size": 0, "error": None}
+    try:
+        with open(pdf_path, "rb") as f:
+            data = f.read()
+    except OSError as exc:
+        result["error"] = f"PDF 文件不存在或不可读（{exc}）"
+        return result
+    result["size"] = len(data)
+    if not data:
+        result["error"] = "PDF 文件为空（0 字节）"
+    elif not data.startswith(b"%PDF-"):
+        result["error"] = "PDF 文件头不是 %PDF-，内容已损坏或不是 PDF"
+    elif b"%%EOF" not in data[-1024:]:
+        result["error"] = "PDF 缺少结尾 %%EOF，文件被截断"
+    elif b"startxref" not in data[-2048:]:
+        result["error"] = "PDF 缺少 startxref，文件不完整"
+    else:
+        result["pages"] = count_pdf_pages(data)
+        if result["pages"] < 1:
+            result["error"] = "PDF 解析不到任何页面，文件不完整"
+        else:
+            result["ok"] = True
+    if not result["ok"] and not result["pages"]:
+        result["pages"] = count_pdf_pages(data)
+    return result
+
+
+def _validate_pdf_with_settle(pdf_path, settle_seconds):
+    """校验 PDF；不完整时短暂等待文件落盘稳定后再判（防异步写一半）。
+
+    文件大小/mtime 持续变化说明浏览器还在写，等到稳定或超时；稳定
+    超过约 0.5 秒仍不完整就判定截断，交给上层重试，不空等。
+    """
+    check = validate_pdf_file(pdf_path)
+    if check["ok"] or not settle_seconds or settle_seconds <= 0:
+        return check
+    deadline = time.monotonic() + settle_seconds
+    last_sig, stable_since = None, time.monotonic()
+    while time.monotonic() < deadline:
+        time.sleep(0.1)
+        check = validate_pdf_file(pdf_path)
+        if check["ok"]:
+            return check
+        try:
+            st = os.stat(pdf_path)
+            sig = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            sig = None
+        now = time.monotonic()
+        if sig != last_sig:
+            last_sig, stable_since = sig, now
+        elif now - stable_since >= 0.5:
+            break
+    return check
 
 
 def html_to_pdf_via_browser(html_path, pdf_path, browser=None, run=False,
-                            timeout=60, which=None):
+                            timeout=60, which=None, profile_dir=None,
+                            virtual_time_budget_ms=(
+                                DEFAULT_VIRTUAL_TIME_BUDGET_MS),
+                            settle_seconds=3.0):
     """HTML 转 PDF：默认只探测+构造命令不执行，供集成方决定何时调用。
 
-    返回 dict：{ok, browser, command, pdf_path, error, fallback}
-    - run=False：ok 表示已找到浏览器且命令可执行，command 为命令列表；
-    - run=True：真执行（subprocess，带超时），ok 以 PDF 文件实际生成为准；
-    - 找不到浏览器：ok=False、command=None、fallback 为手动打印说明。
+    返回 dict：{ok, browser, command, pdf_path, error, fallback,
+    pages, attempts, profile_dir}
+    - run=False：ok 表示已找到浏览器且命令可执行。command 已带独立
+      profile_dir（未传时生成一个唯一临时路径、尚未创建）与
+      virtual-time-budget；集成方若自行执行该命令，执行后应删除
+      profile_dir。attempts=0、pages=None。
+    - run=True：真执行（subprocess，timeout 为每次尝试的超时）。
+      每次尝试用全新的临时 user-data-dir（传了 profile_dir 则用它、
+      不删除），打印后做完整性校验（%PDF/%%EOF/页数）；不完整或
+      执行失败自动重试一次（共至多 2 次）。成功 ok=True 且 pages 为
+      页数、attempts 为实际尝试次数；最终失败 ok=False、error 写明
+      每次失败原因。原有同名 PDF 会先备份，最终失败时恢复、不被
+      半截文件覆盖。
+    - 找不到浏览器：ok=False、command=None、attempts=0、
+      fallback 为手动打印说明。
     输入应是 report_html 生成的自包含 HTML（离线可打印）。
     """
     browser = browser or find_browser_for_pdf(which=which)
+    result = {"ok": False, "browser": browser, "command": None,
+              "pdf_path": str(pdf_path), "error": None,
+              "fallback": _PDF_FALLBACK, "pages": None, "attempts": 0,
+              "profile_dir": str(profile_dir) if profile_dir else None}
     if not browser:
-        return {"ok": False, "browser": None, "command": None,
-                "pdf_path": str(pdf_path), "error": "browser_not_found",
-                "fallback": _PDF_FALLBACK}
-    command = build_pdf_command(browser, html_path, pdf_path)
-    result = {"ok": True, "browser": browser, "command": command,
-              "pdf_path": str(pdf_path), "error": None, "fallback": _PDF_FALLBACK}
-    if not run:
+        result["error"] = "browser_not_found"
         return result
+    if not run:
+        if not profile_dir:
+            profile_dir = os.path.join(
+                tempfile.gettempdir(),
+                f"ai-hot-desk-pdf-{uuid.uuid4().hex}")
+            result["profile_dir"] = profile_dir
+        result["command"] = build_pdf_command(
+            browser, html_path, pdf_path, profile_dir=profile_dir,
+            virtual_time_budget_ms=virtual_time_budget_ms)
+        result["ok"] = True
+        return result
+
+    if not os.path.isfile(html_path):
+        result["error"] = f"HTML 文件不存在，无法转 PDF：{html_path}"
+        return result
+    pdf_abs = os.path.abspath(str(pdf_path))
+    parent = os.path.dirname(pdf_abs)
     try:
-        parent = os.path.dirname(os.path.abspath(str(pdf_path)))
         os.makedirs(parent, exist_ok=True)
-        proc = subprocess.run(command, timeout=timeout,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if os.path.isfile(pdf_path) and os.path.getsize(pdf_path) > 0:
-            return result
-        result["ok"] = False
-        result["error"] = (f"浏览器退出码 {proc.returncode} 且未生成 PDF："
-                           + proc.stderr.decode("utf-8", "ignore")[-500:])
-    except Exception as exc:
-        result["ok"] = False
-        result["error"] = f"{type(exc).__name__}: {exc}"
-    return result
+    except OSError as exc:
+        result["error"] = f"无法创建 PDF 输出目录 {parent}：{exc}"
+        return result
+
+    # 备份旧 PDF：重试期间目标路径会被半截文件占用，最终失败要能恢复
+    backup = None
+    if os.path.isfile(pdf_abs):
+        backup = os.path.join(
+            parent, f".{os.path.basename(pdf_abs)}.bak-{uuid.uuid4().hex}")
+        try:
+            os.replace(pdf_abs, backup)
+        except OSError:
+            backup = None  # 备份失败不阻塞生成，旧文件会被直接覆盖
+
+    failures = []
+    try:
+        for attempt in (1, 2):  # 首次 + 不完整自动重试一次
+            result["attempts"] = attempt
+            tmp_profile = None
+            try:
+                if profile_dir:
+                    attempt_profile = str(profile_dir)
+                    os.makedirs(attempt_profile, exist_ok=True)
+                else:
+                    tmp_profile = tempfile.TemporaryDirectory(
+                        prefix="ai-hot-desk-pdf-",
+                        ignore_cleanup_errors=True)
+                    attempt_profile = tmp_profile.name
+                result["profile_dir"] = attempt_profile
+                command = build_pdf_command(
+                    browser, html_path, pdf_path,
+                    profile_dir=attempt_profile,
+                    virtual_time_budget_ms=virtual_time_budget_ms)
+                result["command"] = command
+                if os.path.isfile(pdf_abs):
+                    os.remove(pdf_abs)  # 清掉上一次的半截文件再重试
+                proc = subprocess.run(command, timeout=timeout,
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE)
+                check = _validate_pdf_with_settle(pdf_abs, settle_seconds)
+                result["pages"] = check["pages"] or None
+                if check["ok"]:
+                    result["ok"] = True
+                    result["error"] = None
+                    return result
+                stderr = (proc.stderr or b"").decode(
+                    "utf-8", "ignore").strip()[-500:]
+                reason = check["error"]
+                if proc.returncode:
+                    reason += f"（浏览器退出码 {proc.returncode}）"
+                if stderr:
+                    reason += f"：{stderr}"
+                failures.append(f"第{attempt}次：{reason}")
+            except subprocess.TimeoutExpired:
+                failures.append(
+                    f"第{attempt}次：浏览器超时（{timeout} 秒）未完成打印")
+            except Exception as exc:
+                failures.append(f"第{attempt}次：{type(exc).__name__}: {exc}")
+            finally:
+                if tmp_profile is not None:
+                    tmp_profile.cleanup()
+        result["error"] = ("PDF 生成失败（已尝试 2 次）：" + "；".join(failures)
+                           + "。可打开 HTML 报告用浏览器 Ctrl+P 另存为 PDF。")
+        return result
+    finally:
+        if backup and os.path.isfile(backup):
+            if result["ok"]:
+                try:
+                    os.remove(backup)
+                except OSError:
+                    pass
+            else:  # 最终失败：清掉半截文件，恢复旧 PDF
+                try:
+                    if os.path.isfile(pdf_abs):
+                        os.remove(pdf_abs)
+                    os.replace(backup, pdf_abs)
+                except OSError:
+                    pass
 
 
 # ------------------------- 崩溃日志反馈包 -------------------------

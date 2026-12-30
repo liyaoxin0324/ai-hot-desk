@@ -93,7 +93,7 @@ class ScanDisplayTests(unittest.TestCase):
                  mock.patch.object(core, "weread_shelf_mps", return_value=[{"id": "MP_WXS_99", "name": "自动展示测试号"}]), \
                  mock.patch.object(app_mod, "WereadQRLogin", FakeSession):
                 core.init_db()
-                app.add_mp_dialog(0)
+                app.add_mp_dialog(4)  # v1.6.3：扫码页签为可选第 5 页，默认打开免登录搜索页
                 root.after(1500, verify)
                 root.mainloop()
             if errors:

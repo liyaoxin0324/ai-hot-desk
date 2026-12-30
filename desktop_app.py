@@ -30,7 +30,7 @@ except Exception:
     planner_core = media_tools = festival_cards = None
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.4"
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 THEMES = {
     "light": dict(BG="#EEF2F7", CARD="#FFFFFF", BORDER="#DCE4EF", LINE="#E6EDF5",
@@ -237,7 +237,10 @@ class App:
         self._theme_listeners = []  # v1.6.1 子窗口主题即时跟随回调
         self._festival_imgs = {}
         self._density = core.get_cfg().get("card_density", "comfort")
+        self._show_splash()  # 启动骨架屏：先画主题色界面，避免模块全黑慢启动
         self._build_ui()
+        self._splash.lift()
+        self.root.after(900, self._hide_splash)
         self._sync_view_buttons()
         self._register_global_hotkey()
         self.root.after(1200, self._festival_check)
@@ -258,15 +261,95 @@ class App:
             pass
         core.init_db()
         self._push_job_running = False
+        self._report_push_inflight = set()   # v1.6.3 日报微信推送防重复（进行中）
+        self._report_push_last = {}          # v1.6.3 日报微信推送防重复（最近尝试时间）
+        self._report_push_lock = threading.Lock()
         threading.Thread(target=self._scheduler, daemon=True).start()
         self.root.after(300, self.refresh_ui)
         if not core.get_cfg().get("deepseek_api_key"):
             self.root.after(700, lambda: messagebox.showinfo(
                 "首次使用提示",
                 "欢迎使用 AI 热点助手！\n\n1. 先点击右上角「API Key 设置」填入 DeepSeek API Key（用于 AI 打分和详细摘要）。\n"
-                "2. 想添加公众号：点「添加公众号」，用手机微信扫码授权即可自动登录并勾选公众号；"
-                "也可以直接粘贴任意公众号文章链接添加（无需 Cookie）。"))
+                "2. 想添加公众号：点「添加公众号」，默认免登录——搜索名称、粘贴文章链接或手动添加均可，"
+                "无需 Cookie；微信读书扫码只是可选方式（同步书架时再用）。"))
         threading.Timer(3.0, self._initial_cycle).start()
+
+    def _show_splash(self):
+        """启动动画/骨架屏：主题色背景+品牌+骨架块+进度，首屏不再黑块。"""
+        sp = tk.Frame(self.root, bg=BG)
+        sp.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self._splash = sp
+        center = tk.Frame(sp, bg=BG)
+        center.place(relx=0.5, rely=0.42, anchor="center")
+        logo = tk.Canvas(center, width=72, height=72, bg=BG, highlightthickness=0)
+        logo.pack()
+        draw_round_rect(logo, 2, 2, 68, 68, r=18, fill=ACCENT)
+        logo.create_text(36, 36, text="AH", fill="white",
+                         font=("Microsoft YaHei UI", 20, "bold"))
+        logo.create_oval(56, 8, 66, 18, fill="#FFB020", outline="")
+        tk.Label(center, text="AI 热点助手", bg=BG, fg=FG,
+                 font=("Microsoft YaHei UI", 18, "bold")).pack(pady=(14, 4))
+        self._splash_msg = tk.Label(center, text="正在加载热点…", bg=BG, fg=MUTED,
+                                    font=("Microsoft YaHei UI", 10))
+        self._splash_msg.pack()
+        bar = ttk.Progressbar(center, mode="indeterminate", length=260)
+        bar.pack(pady=(16, 20))
+        bar.start(12)
+        self._splash_bar = bar
+        # 骨架块（模拟统计卡/列表轮廓，呼吸闪烁）
+        sk = tk.Canvas(center, width=520, height=110, bg=BG, highlightthickness=0)
+        sk.pack()
+        self._skeleton = sk
+        self._skeleton_phase = 0
+        self._animate_skeleton()
+        try:
+            self.root.update_idletasks()
+            self.root.update()
+        except Exception:
+            pass
+
+    def _animate_skeleton(self):
+        sp = getattr(self, "_splash", None)
+        if sp is None or not sp.winfo_exists():
+            return
+        self._skeleton_phase = (self._skeleton_phase + 1) % 2
+        fill = BORDER if self._skeleton_phase else SEL
+        sk = self._skeleton
+        sk.delete("all")
+        for i in range(4):
+            x = i * 134
+            sk.create_rectangle(x, 0, x + 122, 52, fill=fill, outline="")
+        sk.create_rectangle(0, 64, 520, 82, fill=fill, outline="")
+        sk.create_rectangle(0, 90, 380, 106, fill=fill, outline="")
+        msgs = ("正在加载热点…", "正在整理精选…", "马上就好…")
+        self._splash_msg.configure(text=msgs[self._skeleton_phase % len(msgs)]
+                                   if self._skeleton_phase else msgs[0])
+        self.root.after(420, self._animate_skeleton)
+
+    def _hide_splash(self):
+        sp = getattr(self, "_splash", None)
+        if sp is None:
+            return
+        self._splash = None
+        try:
+            self._splash_bar.stop()
+        except Exception:
+            pass
+        # 淡出（Windows alpha；不支持则直接移除）
+        def fade(alpha=1.0):
+            try:
+                if alpha <= 0.05:
+                    sp.destroy()
+                    self.root.attributes("-alpha", 1.0)
+                    return
+                self.root.attributes("-alpha", alpha)
+                self.root.after(30, lambda: fade(alpha - 0.18))
+            except Exception:
+                try:
+                    sp.destroy()
+                except Exception:
+                    pass
+        fade()
 
     # ---------------- UI 构建 ----------------
     def _configure_styles(self):
@@ -276,8 +359,12 @@ class App:
         except Exception:
             pass
         style.configure("TButton", padding=(12, 7), font=("Microsoft YaHei UI", 9),
-                        background=CARD, foreground=FG, bordercolor=BORDER, focusthickness=0)
-        style.map("TButton", background=[("active", SOFT_BLUE)])
+                        background=CARD, foreground=FG, bordercolor=BORDER,
+                        lightcolor=CARD, darkcolor=BORDER, relief="flat", focusthickness=0)
+        style.map("TButton", background=[("pressed", SEL), ("active", SOFT_BLUE),
+                                         ("disabled", SOFT_GREY)],
+                  foreground=[("disabled", MUTED)],
+                  bordercolor=[("active", ACCENT)])
         style.configure("Accent.TButton", padding=(14, 7), font=("Microsoft YaHei UI", 9, "bold"),
                         background=INK, foreground="white", bordercolor=INK, focusthickness=0)
         style.map("Accent.TButton", background=[("active", ACCENT_HOVER)])
@@ -309,9 +396,17 @@ class App:
                         bordercolor=CARD, arrowcolor=MUTED, relief="flat")
         style.map("Vertical.TScrollbar", background=[("active", SOFT_BLUE)])
         style.configure("TPanedwindow", background=BG)
-        style.configure("TNotebook", background=CARD, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(16, 9), font=("Microsoft YaHei UI", 9))
-        style.map("TNotebook.Tab", foreground=[("selected", ACCENT)])
+        style.configure("TNotebook", background=CARD, borderwidth=0, tabmargins=(2, 4, 2, 0))
+        style.configure("TNotebook.Tab", padding=(12, 8), font=("Microsoft YaHei UI", 9),
+                        background=HEAD_BG, foreground=MUTED, bordercolor=BORDER,
+                        lightcolor=HEAD_BG, darkcolor=BORDER)
+        style.map("TNotebook.Tab",
+                  background=[("selected", CARD), ("active", SOFT_BLUE)],
+                  foreground=[("selected", ACCENT), ("active", FG)],
+                  expand=[("selected", (1, 2, 1, 0))])
+        style.configure("Horizontal.TProgressbar", background=ACCENT,
+                        troughcolor=SOFT_GREY, bordercolor=BORDER,
+                        lightcolor=ACCENT, darkcolor=ACCENT, thickness=8)
 
     def _build_ui(self):
         self._configure_styles()
@@ -350,6 +445,14 @@ class App:
         mdensity.add_radiobutton(label="紧凑", value="compact", variable=self._density_var,
                                  command=lambda: self.set_density("compact"))
         mset.add_cascade(label="卡片密度", menu=mdensity)
+        self._hide_viewed_var = tk.BooleanVar(
+            value=bool(core.get_cfg().get("hide_viewed", True)))
+        mset.add_checkbutton(
+            label="已看过的新闻移出主页（收藏/稍后读保留）",
+            variable=self._hide_viewed_var,
+            command=lambda: (core.save_cfg(
+                {"hide_viewed": bool(self._hide_viewed_var.get())}),
+                self.refresh_articles(force=True)))
         mtpl = tk.Menu(mset, tearoff=0)
         self._tpl_var = tk.StringVar(value=core.get_cfg().get("report_template", "magazine"))
         for _v, _l in (("magazine", "杂志风"), ("minimal", "极简风")):
@@ -363,7 +466,7 @@ class App:
         mset.add_command(label="学习收藏", command=self.learning_dialog)
         mset.add_command(label="RSS 源管理（自定义/OPML）", command=self.sources_dialog)
         mset.add_command(label="通道健康状态", command=self.health_dialog)
-        mset.add_command(label="趋势周报 / 费用 / 去重", command=self.trends_dialog)
+        mset.add_command(label="生成周报（打开 HTML）/ 费用 / 去重", command=self.trends_dialog)
         mset.add_command(label="导出数据备份（学习收藏+收藏+配置）", command=self.export_backup)
         mset.add_command(label="导入学习收藏备份", command=self.import_backup)
         menubar.add_cascade(label="设置", menu=mset)
@@ -408,10 +511,10 @@ class App:
         self.v_src = tk.StringVar(value="-")
         self.v_next = tk.StringVar(value="-")
         specs = [
-            ("◷", "运行状态", self.v_state, self.v_step),
-            ("✦", "热点精选 / 文章总数", self.v_cnt, "实时更新"),
-            ("◈", "公众号 / RSS 信息源", self.v_src, "实时更新"),
-            ("⏱", "下次自动采集 / 推送", self.v_next, "定时自动执行"),
+            ("●", "运行状态", self.v_state, self.v_step),
+            ("★", "热点精选 / 文章总数", self.v_cnt, "实时更新"),
+            ("◆", "公众号 / RSS 信息源", self.v_src, "实时更新"),
+            ("▶", "下次自动采集 / 推送", self.v_next, "定时自动执行"),
         ]
         tile_colors = [ACCENT, "#9333EA", GREEN, "#EA580C"]
         for i, (icon, label, var, sub) in enumerate(specs):
@@ -431,7 +534,8 @@ class App:
                      anchor="w").pack(anchor="w", pady=(1, 0))
             sv = tk.StringVar(value=sub or "") if not isinstance(sub, tk.StringVar) else sub
             tk.Label(f, textvariable=sv, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
-                     anchor="w").pack(anchor="w", padx=16, pady=(4, 14))
+                     anchor="w", justify="left", wraplength=250).pack(
+                         anchor="w", padx=16, pady=(4, 14))
 
         # 工具栏（视图切换 + 操作）
         bar_box = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -439,7 +543,7 @@ class App:
         bar1 = tk.Frame(bar_box, bg=CARD)
         bar1.pack(fill="x", padx=16, pady=(12, 6))
         ttk.Button(bar1, text="＋ 添加公众号", command=lambda: self.add_mp_dialog(0)).pack(side="left")
-        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(4)).pack(side="left", padx=8)
+        ttk.Button(bar1, text="公众号管理", command=lambda: self.add_mp_dialog(3)).pack(side="left", padx=8)
         ttk.Button(bar1, text="抓取视频热点", command=self.trigger_video_hot).pack(side="left")
         ttk.Button(bar1, text="抓取社会热搜", command=self.trigger_social_hot).pack(side="left", padx=8)
         ttk.Button(bar1, text="关键词订阅", command=self.keyword_dialog).pack(side="left")
@@ -449,7 +553,7 @@ class App:
         ttk.Button(bar1, text="定时与推送设置", command=self.schedule_dialog).pack(side="left")
         ttk.Button(bar1, text="源管理", command=self.sources_dialog).pack(side="left", padx=8)
         ttk.Button(bar1, text="健康", command=self.health_dialog).pack(side="left")
-        ttk.Button(bar1, text="周报", command=self.trends_dialog).pack(side="left", padx=8)
+        ttk.Button(bar1, text="周报（HTML）", command=self.trends_dialog).pack(side="left", padx=8)
 
         bar2 = tk.Frame(bar_box, bg=CARD)
         bar2.pack(fill="x", padx=16, pady=(0, 12))
@@ -459,10 +563,10 @@ class App:
                  ("视频热点", "视频热点（热门视频/话题）"), ("关键词", "关键词命中"),
                  ("公众号", "仅公众号文章"), ("全部", "全部文章（最新入库）"),
                  ("★ 收藏", "我的收藏"), ("● 未读", "未读内容"),
-                 ("🕐 稍后读", "稍后读队列")]
+                 ("✓ 已读", "已读内容"), ("🕐 稍后读", "稍后读队列")]
         for text, value in views:
             b = tk.Button(bar2, text=text, bg=CARD, fg=MUTED, bd=0, relief="flat",
-                          font=("Microsoft YaHei UI", 9, "bold"), padx=14, pady=6, cursor="hand2",
+                          font=("Microsoft YaHei UI", 9, "bold"), padx=10, pady=6, cursor="hand2",
                           command=lambda v=value: self.set_view(v))
             b.pack(side="left")
             b.bind("<Enter>", lambda e, bb=b: bb.configure(bg=SOFT_BLUE))
@@ -479,7 +583,7 @@ class App:
 
         tk.Label(bar2, text="搜索", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.v_search = tk.StringVar()
-        se = ttk.Entry(bar2, textvariable=self.v_search, width=24)
+        se = ttk.Entry(bar2, textvariable=self.v_search, width=17)
         se.pack(side="left", padx=(6, 8))
         se.bind("<KeyRelease>", lambda e: self.refresh_articles(force=True))
         self.search_entry = se
@@ -517,7 +621,7 @@ class App:
         lh.pack(fill="x", padx=16, pady=(14, 8))
         tk.Label(lh, text="热点列表", bg=CARD, fg=FG,
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
-        tk.Label(lh, text="悬停看摘要　双击打开原文 / 视频", bg=CARD, fg=MUTED,
+        tk.Label(lh, text="悬停/双击看过即移出主页 · ✓已读可恢复", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="right")
         # v1.6.0 分页控件（每页 100 条）
         self._page_lbl = tk.Label(lh, text="", bg=CARD, fg=MUTED,
@@ -548,6 +652,13 @@ class App:
         self.lbl_empty = tk.Label(left, text="🌱 这里还空着\n点「立即采集」抓取今日热点，或切换上方视图看看",
                                   bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 11), justify="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        # 真实用户点击/键盘切换才算看过（程序自动选中不算）
+        self.tree.bind("<ButtonRelease-1>", lambda e: self._mark_viewed(
+            self.tree.identify_row(e.y), refresh_delay=2500))
+        self.tree.bind("<KeyRelease-Up>", lambda e: self._mark_viewed(
+            (self.tree.selection() or [None])[0], refresh_delay=2500))
+        self.tree.bind("<KeyRelease-Down>", lambda e: self._mark_viewed(
+            (self.tree.selection() or [None])[0], refresh_delay=2500))
         self.tree.bind("<Double-1>", lambda e: self.open_url())
         self.tree.bind("<Motion>", self._on_motion)
         self.tree.bind("<Leave>", lambda e: self._hide_tip())
@@ -670,7 +781,19 @@ class App:
                 core.run_cycle(analyze_limit=120)
             p, n = core.make_daily_report(date_str)
             core.log("日报已生成", f"{os.path.basename(p)}，{n} 条")
-            ok, msg = core.push_daily_report_remote(date_str, n)
+            # 定时流程自己推一次并登记防重复；统一弹窗钩子不会再推第二遍。
+            # push_on_report_generated 关闭时 core 会跳过本次自动推送并返回说明。
+            cfg = core.get_cfg()
+            channel = (cfg.get("push_wechat_channel") or "").strip()
+            key = (cfg.get("push_wechat_key") or "").strip()
+            if not self._wechat_push_enabled(cfg) or not channel:
+                ok, msg = True, "微信推送未开启（仅桌面提醒）"
+            elif not key:
+                ok, msg = False, ("已选择微信推送渠道但未填 Key：请在「定时与推送设置」"
+                                  "填入 Server酱 SendKey（或 PushPlus Token / 企业微信 Webhook）。")
+            else:
+                self._mark_report_pushed(date_str)
+                ok, msg = core.push_daily_report_remote(date_str, n)
             core.log("推送结果", msg, state="done" if ok else "error")
             self.root.after(0, lambda: self._on_push_done(date_str, n, ok, msg))
         except Exception as e:
@@ -680,6 +803,136 @@ class App:
             self._push_job_running = False
             if core.get_cfg().get("schedule_mode", "daily") == "daily":
                 self.next_run_ts = self._compute_next_run_ts()
+
+    # ---------------- 日报生成后：统一弹窗 + 微信推送（v1.6.3） ----------------
+    def _push_state(self):
+        if not hasattr(self, "_report_push_inflight"):
+            self._report_push_inflight = set()
+            self._report_push_last = {}
+            self._report_push_lock = threading.Lock()
+        return self._report_push_inflight, self._report_push_last, self._report_push_lock
+
+    def _wechat_push_enabled(self, cfg=None):
+        """微信推送总开关。旧配置无 push_wechat_enabled 时按「是否已选渠道」推断，兼容存量用户。"""
+        cfg = core.get_cfg() if cfg is None else cfg
+        if "push_wechat_enabled" in cfg:
+            return bool(cfg.get("push_wechat_enabled"))
+        return bool((cfg.get("push_wechat_channel") or "").strip())
+
+    def _mark_report_pushed(self, date_str):
+        _inflight, last, lock = self._push_state()
+        with lock:
+            last[date_str] = time.time()
+
+    def _maybe_push_report_wechat(self, date_str, n, on_done=None):
+        """按 push_on_report_generated 配置在后台线程推送日报到微信，防重复。
+
+        返回立即展示的状态文案；推送结束在 UI 线程回调 on_done(ok, msg)，
+        无回调时失败直接弹窗报错。未开启/未配置时静默跳过（只给状态文案，不弹窗打扰）。
+        """
+        cfg = core.get_cfg()
+        if not bool(cfg.get("push_on_report_generated", True)):
+            return "微信推送：已关闭「生成后自动推送」（可在「定时与推送设置」中开启）"
+        channel = (cfg.get("push_wechat_channel") or "").strip()
+        key = (cfg.get("push_wechat_key") or "").strip()
+        if not self._wechat_push_enabled(cfg) or not channel:
+            return ("微信推送：未开启/未配置（在「定时与推送设置」开启微信推送总开关并填入 "
+                    "Server酱 SendKey 等后，生成日报会自动推到微信）")
+        inflight, last, lock = self._push_state()
+        with lock:
+            now = time.time()
+            if date_str in inflight or now - last.get(date_str, 0) < 30:
+                return "微信推送：刚刚已推送过同一天日报，避免重复发送"
+            inflight.add(date_str)
+            last[date_str] = now
+        if not key:
+            with lock:
+                inflight.discard(date_str)
+            msg = ("已选择微信推送渠道但未填 Key：请在「定时与推送设置」填入 "
+                   "Server酱 SendKey（或 PushPlus Token / 企业微信 Webhook）后重试。")
+            if on_done is not None:
+                self.root.after(0, lambda: on_done(False, msg))
+            else:
+                self.root.after(0, lambda: messagebox.showerror("微信推送失败", msg))
+            return "微信推送：失败，未填 SendKey/Key"
+
+        def job():
+            try:
+                fn = getattr(core, "push_daily_report_remote", None)
+                if fn is None:
+                    raise RuntimeError("core.push_daily_report_remote 不可用")
+                ok, msg = fn(date_str, n)
+            except Exception as e:
+                ok, msg = False, f"微信推送失败：{str(e)[:150]}"
+            with lock:
+                inflight.discard(date_str)
+            core.log("日报微信推送", msg, state="done" if ok else "error")
+            if on_done is not None:
+                self.root.after(0, lambda: on_done(ok, msg))
+            elif not ok:
+                self.root.after(0, lambda: messagebox.showerror("微信推送失败", msg))
+
+        threading.Thread(target=job, daemon=True).start()
+        return "微信推送：正在后台推送到微信…"
+
+    def _open_daily_html(self, date_str, parent=None):
+        try:
+            hp = core.make_daily_report_html(date_str)
+            platform_utils.open_path(hp)
+            return hp
+        except Exception as e:
+            messagebox.showerror("HTML 日报", str(e), parent=parent or self.root)
+            return None
+
+    def _on_report_generated(self, date_str, n, source="手动生成",
+                             already_pushed=False, push_ok=None, push_msg=None):
+        """手动生成/重新生成/定时完成统一弹窗：含「打开 HTML 日报」与微信推送状态。"""
+        win = tk.Toplevel(self.root)
+        self._report_done_win = win
+        win.title("日报已生成")
+        win.geometry("540x310")
+        win.minsize(500, 280)
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        self._dialog_icon(win)
+        tk.Label(win, text=f"☀ {source}完成", bg=CARD, fg=FG,
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=20, pady=(18, 4))
+        tk.Label(win, text=f"{date_str} · 精选 {n} 条", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 10)).pack(anchor="w", padx=20)
+        v_status = tk.StringVar(value="微信推送：准备中…")
+        tk.Label(win, textvariable=v_status, bg=CARD, fg=FG, justify="left",
+                 wraplength=490, font=("Microsoft YaHei UI", 9)).pack(
+                     anchor="w", padx=20, pady=(12, 4))
+        tk.Label(win, text="HTML 日报会在浏览器打开，标题链接可直接点击；"
+                           "微信推送需先在「定时与推送设置」配置 Server酱 SendKey 等。",
+                 bg=CARD, fg=MUTED, justify="left", wraplength=490,
+                 font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=20)
+        row = tk.Frame(win, bg=CARD)
+        row.pack(side="bottom", fill="x", padx=20, pady=16)
+        ttk.Button(row, text="打开 HTML 日报", style="Accent.TButton",
+                   command=lambda: self._open_daily_html(date_str, parent=win)).pack(side="left")
+        ttk.Button(row, text="查看日报预览",
+                   command=lambda: (win.destroy(), self.view_report(date_str))).pack(side="left", padx=8)
+        ttk.Button(row, text="关闭", command=win.destroy).pack(side="right")
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+        if already_pushed:
+            v_status.set(f"微信推送：{push_msg or '已处理'}")
+            if push_ok is False:
+                win.after(80, lambda: win.winfo_exists() and messagebox.showerror(
+                    "微信推送失败", push_msg or "微信推送未成功", parent=win))
+        else:
+            def done(ok, msg):
+                if win.winfo_exists():
+                    v_status.set(f"微信推送：{msg}")
+                if not ok:
+                    messagebox.showerror("微信推送失败", msg,
+                                         parent=win if win.winfo_exists() else self.root)
+            v_status.set(self._maybe_push_report_wechat(date_str, n, on_done=done))
+        return win
 
     def _show_toast_card(self, title, subtitle, extra=""):
         """右下角桌面通知卡片（不依赖系统通知权限，不会被静默吞掉）。"""
@@ -726,12 +979,14 @@ class App:
                 self.root.lift()
             except Exception:
                 pass
-            remote_enabled = bool(core.get_cfg().get("push_wechat_channel") and core.get_cfg().get("push_wechat_key"))
+            cfg = core.get_cfg()
+            remote_enabled = bool(self._wechat_push_enabled(cfg)
+                                  and (cfg.get("push_wechat_channel") or "").strip())
             extra = f"手机推送：{msg}" if remote_enabled else "已保存到本地日报目录，点击可查看原文链接"
             self._show_toast_card("☀ 今日 AI 热点日报已送达", f"{date_str} · 精选 {n} 条", extra)
-            self.view_report(date_str)
-        if not ok and core.get_cfg().get("push_wechat_channel"):
-            messagebox.showwarning("手机远程推送未成功", f"{msg}\n\n桌面日报已正常生成，可检查推送 Key 是否正确。")
+        # 与手动生成/重新生成统一的完成弹窗（含「打开 HTML 日报」）；定时已推过，不重复推。
+        self._on_report_generated(date_str, n, "定时生成", already_pushed=True,
+                                  push_ok=ok, push_msg=msg)
 
     # ---------------- 数据与刷新 ----------------
     def query_articles(self):
@@ -755,6 +1010,9 @@ class App:
         elif mode.startswith("未读"):
             where = "WHERE read_at IS NULL"
             params = ()
+        elif mode.startswith("已读"):
+            where = "WHERE read_at IS NOT NULL"
+            params = ()
         elif mode.startswith("稍后读"):
             where = "WHERE coalesce(read_later,0)=1"
             params = ()
@@ -772,9 +1030,16 @@ class App:
                      if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC")
         else:
             order = "ORDER BY score DESC, created_at DESC" if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC"
+        # v1.6.4 已看过移出主页：精选/全部/热搜/视频/公众号/关键词视图隐藏已读，
+        # 收藏与稍后读豁免（不误删）；收藏/未读/已读/稍后读视图本身不隐藏。
+        if core.get_cfg().get("hide_viewed", True) and not mode.startswith(
+                ("我的收藏", "未读", "已读", "稍后读")):
+            hide = ("(read_at IS NULL OR coalesce(favorite,0)=1 "
+                    "OR coalesce(read_later,0)=1)")
+            where = f"{where} AND {hide}" if where else f"WHERE {hide}"
         conn = sqlite3.connect(core.DB_PATH, timeout=30)
         rows = conn.execute(
-            f"SELECT id,score,source,title,published,url,summary,body,source_type,heat,analyzed,favorite,read_at,cover "
+            f"SELECT id,score,source,title,published,url,summary,body,source_type,heat,analyzed,favorite,read_at,cover,coalesce(read_later,0) "
             f"FROM articles {where} {order} LIMIT 500", params).fetchall()
         conn.close()
         kw = self.v_search.get().strip()
@@ -828,7 +1093,12 @@ class App:
             conn.close()
             st_cn = STATE_CN.get(st["state"], st["state"])
             self.v_state.set(st_cn)
-            self.v_step.set((st.get("step", "") + " " + (st.get("detail", "")[:18])).strip() or "-")
+            _step = (st.get("step", "") + " " + str(st.get("detail", ""))).strip()
+            if "书架" in _step and ("失败" in _step or "错误" in _step):
+                _step = "书架同步失败（不影响免登录添加公众号）"
+            elif len(_step) > 42:
+                _step = _step[:42] + "…"
+            self.v_step.set(_step or "-")
             self.v_cnt.set(f"{sel} / {total}")
             self.v_src.set(f"{mp_n} / {len(core.load_json(core.SOURCES_PATH, []))}")
             if st["state"] == "running":
@@ -910,8 +1180,12 @@ class App:
                 self.tree.selection_set(cur_iid)
                 self.tree.see(cur_iid)
             elif not cur_iid and rows:
+                # 程序自动选中不算看过：selection_set 会触发 <<TreeviewSelect>>
+                # 事件回调 on_select，必须抑制标记，否则第一条被误标已读移出
+                self._suppress_viewed = True
                 self.tree.selection_set(rows[0][0])
-                self.on_select()
+                self.on_select(mark_viewed=False)
+                self.root.after(150, lambda: setattr(self, "_suppress_viewed", False))
         if getattr(self, "v_card", None) is not None and self.v_card.get():
             if getattr(self, "_tree_sb", None) is not None:
                 self._tree_sb.pack_forget()  # 卡片模式隐藏列表滚动条，免右侧白条
@@ -923,7 +1197,32 @@ class App:
             if getattr(self, "_tree_sb", None) is not None and not self._tree_sb.winfo_ismapped():
                 self._tree_sb.pack(side="right", fill="y", padx=(0, 12), pady=(0, 14))
 
-    def on_select(self, _event=None):
+    def _mark_viewed(self, row_id, refresh_delay=None):
+        """v1.6.4 标记已看过并移出主页（收藏/稍后读豁免隐藏，可在✓已读恢复）。"""
+        if not row_id:
+            return
+        try:
+            core.set_article_flag(row_id, read=True)
+        except Exception:
+            return
+        if refresh_delay is not None and core.get_cfg().get("hide_viewed", True):
+            if getattr(self, "_viewed_refresh_after", None):
+                try:
+                    self.root.after_cancel(self._viewed_refresh_after)
+                except Exception:
+                    pass
+            self._viewed_refresh_after = self.root.after(
+                refresh_delay, lambda: self.refresh_articles(force=True))
+
+    def restore_unread(self):
+        """把已读条目恢复到主页（标为未读）。"""
+        r = self.cur_row
+        if not r:
+            return
+        core.set_article_flag(r[0], read=False)
+        self.refresh_articles(force=True)
+
+    def on_select(self, _event=None, mark_viewed=False):  # 默认不标记：程序选中也触发此回调
         sel = self.tree.selection()
         if not sel:
             return
@@ -932,8 +1231,11 @@ class App:
             return
         self.cur_row = r
         try:
-            if len(r) > 12 and not r[12]:
-                core.set_article_flag(r[0], read=True)
+            if getattr(self, "_suppress_viewed", False):
+                mark_viewed = False
+            if mark_viewed and len(r) > 12 and not r[12]:
+                # 单击查看详情也算看过：延迟移出主页，先让详情停留可读
+                self._mark_viewed(r[0], refresh_delay=2500)
             if hasattr(self, "btn_fav"):
                 self.btn_fav.configure(text="★ 已收藏" if len(r) > 11 and r[11] else "☆ 收藏")
         except Exception:
@@ -967,8 +1269,10 @@ class App:
         self.detail.configure(state="disabled")
 
     def _on_motion(self, event):
-        self._hide_tip()
         row_id = self.tree.identify_row(event.y)
+        if self._tip and getattr(self, "_tip_row", None) == row_id:
+            return  # 仍悬停同一行，保持摘要浮层，不反复销毁/刷新
+        self._hide_tip()
         if not row_id:
             return
         self._tip_after = self.root.after(450, lambda: self._show_tip(row_id, event.x_root, event.y_root))
@@ -988,6 +1292,10 @@ class App:
             tk.Label(frame, text=s, bg=TIP_BG, fg=MUTED, font=("Microsoft YaHei UI", 9), wraplength=520, justify="left").pack(anchor="w", padx=10, pady=(0, 8))
         tip.geometry(f"+{x + 14}+{y + 16}")
         self._tip = tip
+        # 悬停看过摘要即标记已读，鼠标移开后移出主页（收藏/稍后读豁免）
+        self._tip_viewed_id = row_id
+        self._tip_row = row_id
+        self._mark_viewed(row_id)
 
     def _hide_tip(self):
         if self._tip_after:
@@ -1002,6 +1310,10 @@ class App:
             except Exception:
                 pass
             self._tip = None
+            if getattr(self, "_tip_viewed_id", None):
+                self._tip_viewed_id = None
+                if core.get_cfg().get("hide_viewed", True):
+                    self.root.after(1200, lambda: self.refresh_articles(force=True))
 
 
     # ---------------- v1.5.3：卡片视图/源管理/健康/周报 ----------------
@@ -1014,6 +1326,12 @@ class App:
             self._card_frame.place(x=8, y=52, relwidth=0.985, relheight=0.92)
             self._card_frame.lift()
             return
+        # 内容变化/切视图时回到顶部，避免旧滚动位置留下上方空洞（收藏页实测）
+        if getattr(self, "_card_canvas", None) is not None:
+            try:
+                self._card_canvas.yview_moveto(0)
+            except Exception:
+                pass
         self._card_sig = sig
         if getattr(self, "_card_frame", None) is None:
             fr = tk.Frame(self._left_panel, bg=CARD)
@@ -1033,8 +1351,16 @@ class App:
             self._card_frame, self._card_inner, self._card_canvas = fr, inner, cv
         for w in self._card_inner.winfo_children():
             w.destroy()
+        self._card_inner.grid_rowconfigure(0, weight=0)
+        try:
+            self._card_canvas.yview_moveto(0)
+            self._card_canvas.xview_moveto(0)
+        except Exception:
+            pass
         self._card_frame.place(x=8, y=52, relwidth=0.985, relheight=0.92)
         self._card_frame.lift()
+        self._card_inner.columnconfigure(0, weight=1, uniform="cards")
+        self._card_inner.columnconfigure(1, weight=1, uniform="cards")
         compact = getattr(self, "_density", "comfort") == "compact"
         head_h = 40 if compact else 64
         for i, r in enumerate(rows[:60]):
@@ -1068,7 +1394,7 @@ class App:
                         self.tree.selection_set(rid)
                     except Exception:
                         pass
-                    self.on_select()
+                    self.on_select(mark_viewed=True)
             def _open(_e=None, rid=r[0]):
                 _pick()
                 self.open_url()
@@ -1818,7 +2144,32 @@ class App:
             pass
         self._dialog_text("通道健康状态", "\n".join(lines))
 
+    def _weekly_html_path(self, md_text):
+        """周报 HTML 入口容错：优先 core 新入口，兼容现有 make_weekly_report_html。"""
+        for name in ("make_weekly_report_html", "generate_weekly_report_html",
+                     "make_weekly_html", "weekly_report_html",
+                     "export_weekly_report_html", "make_weekly_report"):
+            fn = getattr(core, name, None)
+            if not callable(fn):
+                continue
+            try:
+                res = fn(md_text)
+            except TypeError:
+                res = fn()
+            if isinstance(res, dict):
+                path = res.get("html_path") or res.get("html") or res.get("path")
+            elif isinstance(res, (tuple, list)):
+                path = next((x for x in res if isinstance(x, str) and x.endswith(".html")),
+                            res[-1] if res else None)
+            else:
+                path = res
+            if path:
+                return str(path)
+        raise RuntimeError("周报 HTML 入口不可用（core 未提供 make_weekly_report_html）")
+
     def trends_dialog(self):
+        """周报入口（菜单/工具栏一致）：默认生成并在浏览器打开 HTML 周报；
+        弹窗保留费用/去重文本与维护功能，Markdown 导出为可选。"""
         parts = []
         if search_trends is not None:
             try:
@@ -1843,36 +2194,116 @@ class App:
             except Exception:
                 pass
         md_text = "# AI 热点趋势周报\n\n" + ("\n".join(parts) or "暂无数据")
-        win = self._dialog_text("趋势周报 / 费用 / 去重", md_text)
+
+        win = tk.Toplevel(self.root)
+        self._weekly_win = win
+        win.title("趋势周报（HTML）/ 费用 / 去重")
+        win.geometry("840x660")
+        win.minsize(720, 540)
+        win.transient(self.root)
+        win.configure(bg=CARD)
+        self._dialog_icon(win)
+        tk.Label(win, text="趋势周报 · HTML", bg=CARD, fg=FG,
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(win, text="周报与日报同格式 HTML（紫粉流光 WEEKLY 版式区分）；使用不到一周时自动补近 7 天社会热点。",
+                 bg=CARD, fg=MUTED, wraplength=790, justify="left",
+                 font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=16, pady=(0, 6))
+        v_status = tk.StringVar(value="正在生成 HTML 周报并在浏览器打开…")
+        tk.Label(win, textvariable=v_status, bg=CARD, fg=MUTED, justify="left",
+                 wraplength=790, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=16, pady=(0, 8))
+        body = tk.Frame(win, bg=CARD)
+        body.pack(fill="both", expand=True, padx=16)
+        txt = tk.Text(body, wrap="word", bg=CARD, fg=FG, font=("Microsoft YaHei UI", 10),
+                      relief="flat", highlightthickness=0)
+        sb = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        # 窗口内不再展示 Markdown 原文：只留费用/去重摘要，周报本体看 HTML
+        _extra = [ln for ln in md_text.splitlines()
+                  if ln.startswith(("## 疑似", "## LLM", "- ", "调用", "内置单价"))]
+        txt.insert("end", "费用 / 去重摘要（周报全文在浏览器 HTML 中查看）\n\n"
+                   + ("\n".join(_extra) if _extra else "暂无费用/去重数据"))
+        txt.configure(state="disabled")
+
         def _open_html():
             try:
-                platform_utils.open_path(core.make_weekly_report_html(md_text))
+                hp = self._weekly_html_path(md_text)
+                platform_utils.open_path(hp)
+                v_status.set(f"HTML 周报已在浏览器打开：{hp}")
+                return hp
             except Exception as e:
+                v_status.set(f"HTML 周报生成/打开失败：{e}")
                 messagebox.showerror("HTML 周报", str(e), parent=win)
-        ttk.Button(win, text="打开 HTML 周报", style="Accent.TButton",
-                   command=_open_html).pack(side="left", padx=(14, 6), pady=(0, 12))
+                return None
+
+        def _export_md():
+            # 可选导出：优先 core 导出入口，否则另存为 Markdown 文件。
+            for name in ("export_weekly_markdown", "export_weekly_report_md", "make_weekly_report_md",
+                         "save_weekly_report_md", "export_weekly_md"):
+                fn = getattr(core, name, None)
+                if callable(fn):
+                    try:
+                        try:
+                            res = fn(md_text)
+                        except TypeError:
+                            res = fn()
+                        path = res.get("path") if isinstance(res, dict) else res
+                        messagebox.showinfo("导出 Markdown", f"已导出：{path}", parent=win)
+                        return
+                    except Exception as e:
+                        messagebox.showerror("导出 Markdown", str(e), parent=win)
+                        return
+            try:
+                from tkinter import filedialog
+                ds = core.now_cst().strftime("%Y-%m-%d")
+                path = filedialog.asksaveasfilename(
+                    parent=win, title="导出 Markdown 周报（可选）",
+                    initialdir=core.REPORT_DIR, initialfile=f"weekly-{ds}.md",
+                    defaultextension=".md", filetypes=[("Markdown", "*.md"), ("全部文件", "*.*")])
+                if not path:
+                    return
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(md_text)
+                v_status.set(f"Markdown 周报已导出：{path}")
+                messagebox.showinfo("导出 Markdown", f"已导出：{path}", parent=win)
+            except Exception as e:
+                messagebox.showerror("导出 Markdown", str(e), parent=win)
+
         def _maint():
             try:
                 r = search_trends.db_maintenance(core.DB_PATH)
-                messagebox.showinfo("数据库维护", f"完成：{r}")
+                messagebox.showinfo("数据库维护", f"完成：{r}", parent=win)
             except Exception as e:
-                messagebox.showerror("数据库维护", str(e))
-        ttk.Button(win, text="数据库维护（清理日志+优化）", command=_maint).pack(side="left", pady=(0, 12))
+                messagebox.showerror("数据库维护", str(e), parent=win)
+
         def _usage():
             try:
                 u = core.data_dir_usage()
-                top = "\n".join(f"{n}  {s/1024:.0f} KB" for n, s in u["files"][:6])
+                top = "\n".join(f"{n}  {sz/1024:.0f} KB" for n, sz in u["files"][:6])
                 messagebox.showinfo("数据目录占用",
                                     f"总占用 {u['total_bytes']/1024/1024:.1f} MB\n{top}", parent=win)
             except Exception as e:
                 messagebox.showerror("数据占用", str(e), parent=win)
-        ttk.Button(win, text="数据占用", command=_usage).pack(side="left", padx=6, pady=(0, 12))
+
         def _archive():
             if messagebox.askyesno("自动归档", "清理 90 天前旧文章？收藏/稍后读保留。", parent=win):
                 n = core.archive_old_articles(90)
                 messagebox.showinfo("自动归档", f"已清理 {n} 条", parent=win)
                 self.refresh_articles(force=True)
-        ttk.Button(win, text="归档90天前", command=_archive).pack(side="left", pady=(0, 12))
+
+        row1 = tk.Frame(win, bg=CARD)
+        row1.pack(fill="x", padx=16, pady=(10, 4))
+        ttk.Button(row1, text="打开 HTML 周报", style="Accent.TButton",
+                   command=_open_html).pack(side="left")
+        ttk.Button(row1, text="导出 Markdown（可选）", command=_export_md).pack(side="left", padx=8)
+        row2 = tk.Frame(win, bg=CARD)
+        row2.pack(fill="x", padx=16, pady=(0, 12))
+        ttk.Button(row2, text="数据库维护（清理日志+优化）", command=_maint).pack(side="left")
+        ttk.Button(row2, text="数据占用", command=_usage).pack(side="left", padx=8)
+        ttk.Button(row2, text="归档90天前", command=_archive).pack(side="left")
+        # 默认行为：生成后自动打开 HTML 周报（所有周报入口一致）。
+        win.after(80, lambda: win.winfo_exists() and _open_html())
 
     def sources_dialog(self):
         if sources_health is None:
@@ -2229,8 +2660,10 @@ class App:
     def _tree_menu(self, event):
         row_id = self.tree.identify_row(event.y)
         if row_id:
+            self._suppress_viewed = True
             self.tree.selection_set(row_id)
-            self.on_select()
+            self.on_select(mark_viewed=False)  # 右键菜单不算看过
+            self.root.after(150, lambda: setattr(self, "_suppress_viewed", False))
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="打开原文 / 视频", command=self.open_url)
         m.add_command(label="复制链接", command=self.copy_link)
@@ -2238,6 +2671,7 @@ class App:
         m.add_command(label="稍后读 / 移出稍后读", command=self.toggle_read_later)
         m.add_command(label="存入学习收藏", command=self.save_to_learning)
         m.add_command(label="加入今日待办", command=self.article_to_todo)
+        m.add_command(label="恢复到主页（标为未读）", command=self.restore_unread)
         m.tk_popup(event.x_root, event.y_root)
 
     def save_to_learning(self):
@@ -2380,6 +2814,7 @@ class App:
             sel = self.tree.selection()
             r = self.art_map.get(sel[0]) if sel else None
         if r and r[5]:
+            self._mark_viewed(r[0], refresh_delay=800)  # 双击打开原文后移出主页
             platform_utils.open_path(r[5])
         else:
             messagebox.showinfo("提示", "请先选中一条热点")
@@ -2580,9 +3015,15 @@ class App:
 
     def trigger_report(self):
         def job():
-            p, n = core.make_daily_report()
+            ds = core.now_cst().strftime("%Y-%m-%d")
+            try:
+                p, n = core.make_daily_report(ds)
+            except Exception as e:
+                self.root.after(0, lambda: messagebox.showerror("日报生成失败", str(e)[:200]))
+                return
             core.log("日报已生成", f"{os.path.basename(p)}，{n} 条")
-            self.root.after(0, lambda: self.view_report())
+            self.root.after(0, lambda: (self.refresh_ui(),
+                                        self._on_report_generated(ds, n, "手动生成")))
         self.run_bg(job, "正在生成今日日报…")
 
     def trigger_full_push_test(self):
@@ -2618,16 +3059,22 @@ class App:
         win.attributes("-topmost", True)
         win.after(1500, lambda: win.winfo_exists() and win.attributes("-topmost", False))
         win.geometry("900x780")
+        win.minsize(760, 560)
         win.configure(bg=CARD)
 
+        # 工具栏两行布局：避免窄窗口下「打印 PDF」等按钮被截断。
         bar = tk.Frame(win, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         bar.pack(fill="x", padx=12, pady=(10, 8))
-        tk.Label(bar, text="日报日期：", bg=CARD, fg=FG).pack(side="left")
+        bar_row1 = tk.Frame(bar, bg=CARD)
+        bar_row1.pack(fill="x", padx=8, pady=(8, 4))
+        bar_row2 = tk.Frame(bar, bg=CARD)
+        bar_row2.pack(fill="x", padx=8, pady=(0, 8))
+        tk.Label(bar_row1, text="日报日期：", bg=CARD, fg=FG).pack(side="left")
         dvar = tk.StringVar(value=date_str)
         dates = sorted({fn.rsplit(".", 1)[0] for fn in os.listdir(core.REPORT_DIR) if fn.endswith((".md", ".html"))}, reverse=True)
         if date_str not in dates:
             dates.insert(0, date_str)
-        dcb = ttk.Combobox(bar, textvariable=dvar, values=dates, width=13)
+        dcb = ttk.Combobox(bar_row1, textvariable=dvar, values=dates, width=13)
         dcb.pack(side="left", padx=4)
 
         body_holder = tk.Frame(win, bg=CARD)
@@ -2649,53 +3096,106 @@ class App:
         t.tag_configure("code", font=("Consolas", 9, "bold"), foreground=ACCENT, background=SOFT_BLUE)
         t.tag_configure("item", spacing1=3, lmargin1=6)
 
-        state = {"raw": "", "link_seq": 0}
+        state = {"raw": "", "link_seq": 0, "link_urls": {}}
+        self._report_link_urls = state["link_urls"]
+
+        # Text 处于 disabled 时 tag_bind 点击不触发（日报链接点不动的根因）：
+        # 改为 widget 级点击/悬停，按鼠标位置的 tag 查 URL map。
+        def _link_url_at(event):
+            try:
+                idx = t.index(f"@{event.x},{event.y}")
+            except Exception:
+                return None
+            for tag in t.tag_names(idx):
+                url = state["link_urls"].get(tag)
+                if url:
+                    return url
+            return None
+
+        def _on_text_click(event):
+            url = _link_url_at(event)
+            if not url:
+                return None
+            opener = getattr(platform_utils, "open_in_browser", None) or webbrowser.open
+            try:
+                opener(url)
+            except Exception as e:
+                messagebox.showerror("打开链接失败", str(e)[:150], parent=win)
+            return "break"
+
+        def _on_text_motion(event):
+            t.configure(cursor="hand2" if _link_url_at(event) else "")
+
+        t.bind("<Button-1>", _on_text_click)
+        t.bind("<Motion>", _on_text_motion)
+
+        _inline_re = re.compile(
+            r"\[([^\]]+)\]\((https?://[^)\s]+)\)|(https?://[^\s<>\]]+)|`([^`]+)`|\*\*([^*]+)\*\*")
+
+        def _insert_link(text, url, base_tags):
+            state["link_seq"] += 1
+            tag = f"link_{state['link_seq']}"
+            t.tag_configure(tag, foreground=ACCENT, underline=True)
+            state["link_urls"][tag] = url
+            t.insert("end", text, tuple(base_tags) + (tag,))
+
+        def insert_inline(text, base_tags):
+            """解析一行内的 Markdown 链接/裸 URL/代码/加粗（含 brief 缩进行的链接）。"""
+            pos = 0
+            for m in _inline_re.finditer(text):
+                if m.start() > pos:
+                    t.insert("end", text[pos:m.start()], base_tags)
+                if m.group(2):
+                    _insert_link(m.group(1), m.group(2), base_tags)
+                elif m.group(3):
+                    url = m.group(3)
+                    trail = ""
+                    while url and url[-1] in "。，；、）】》\"\'":
+                        trail = url[-1] + trail
+                        url = url[:-1]
+                    _insert_link(url, url, base_tags)
+                    if trail:
+                        t.insert("end", trail, base_tags)
+                elif m.group(4):
+                    t.insert("end", m.group(4), tuple(base_tags) + ("code",))
+                elif m.group(5):
+                    t.insert("end", m.group(5), tuple(base_tags) + ("bold",))
+                pos = m.end()
+            if pos < len(text):
+                t.insert("end", text[pos:], base_tags)
 
         def render_md(md_text):
             t.configure(state="normal")
             t.delete("1.0", "end")
             state["raw"] = md_text
+            state["link_seq"] = 0
+            state["link_urls"].clear()
             for raw_line in md_text.splitlines():
                 if not raw_line.strip():
                     t.insert("end", "\n")
                     continue
                 if raw_line.startswith("   "):
-                    t.insert("end", raw_line.strip() + "\n", ("brief",))
+                    # brief 缩进行同样解析链接（此前整行纯文本插入，链接不可点）。
+                    insert_inline(raw_line.strip(), ("brief",))
+                    t.insert("end", "\n", ("brief",))
                     continue
                 line = raw_line.rstrip()
                 if line.startswith("# "):
-                    t.insert("end", line[2:] + "\n", ("h1",))
+                    insert_inline(line[2:], ("h1",))
+                    t.insert("end", "\n", ("h1",))
                     continue
                 if line.startswith("## "):
-                    t.insert("end", line[3:] + "\n", ("h2",))
+                    insert_inline(line[3:], ("h2",))
+                    t.insert("end", "\n", ("h2",))
                     continue
                 if line.startswith("> "):
-                    t.insert("end", line[2:] + "\n", ("quote",))
+                    insert_inline(line[2:], ("quote",))
+                    t.insert("end", "\n", ("quote",))
                     continue
                 line_tag = ("item",)
                 if line.startswith("- "):
                     line = "• " + line[2:]
-                pos = 0
-                pattern = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)|`([^`]+)`|\*\*([^*]+)\*\*")
-                for m in pattern.finditer(line):
-                    if m.start() > pos:
-                        t.insert("end", line[pos:m.start()], line_tag)
-                    if m.group(2):
-                        url = m.group(2)
-                        state["link_seq"] += 1
-                        tag = f"link_{state['link_seq']}"
-                        t.tag_configure(tag, foreground=ACCENT, underline=True)
-                        t.tag_bind(tag, "<Button-1>", lambda e, u=url: platform_utils.open_path(u))
-                        t.tag_bind(tag, "<Enter>", lambda e: t.configure(cursor="hand2"))
-                        t.tag_bind(tag, "<Leave>", lambda e: t.configure(cursor=""))
-                        t.insert("end", m.group(1), line_tag + (tag,))
-                    elif m.group(3):
-                        t.insert("end", m.group(3), line_tag + ("code",))
-                    elif m.group(4):
-                        t.insert("end", m.group(4), line_tag + ("bold",))
-                    pos = m.end()
-                if pos < len(line):
-                    t.insert("end", line[pos:], line_tag)
+                insert_inline(line, line_tag)
                 t.insert("end", "\n", line_tag)
             t.configure(state="disabled")
 
@@ -2709,32 +3209,33 @@ class App:
                     messagebox.showerror("生成失败", str(e), parent=win)
                     return
             if os.path.exists(fp):
-                render_md(open(fp, encoding="utf-8").read())
+                with open(fp, encoding="utf-8") as _f:
+                    render_md(_f.read())
             else:
                 messagebox.showinfo("提示", f"没有找到 {ds} 的日报", parent=win)
 
         def regen():
+            ds = core.now_cst().strftime("%Y-%m-%d")
             try:
-                core.make_daily_report(core.now_cst().strftime("%Y-%m-%d"))
-                dvar.set(core.now_cst().strftime("%Y-%m-%d"))
-                load_d()
+                _p, n = core.make_daily_report(ds)
             except Exception as e:
                 messagebox.showerror("失败", str(e), parent=win)
+                return
+            dvar.set(ds)
+            load_d()
+            self._on_report_generated(ds, n, "重新生成")
 
         def copy_md():
             win.clipboard_clear()
             win.clipboard_append(state["raw"])
             messagebox.showinfo("已复制", "Markdown 原文已复制到剪贴板", parent=win)
 
-        ttk.Button(bar, text="加载", command=load_d).pack(side="left", padx=4)
-        ttk.Button(bar, text="重新生成今日", command=regen).pack(side="left", padx=4)
+        ttk.Button(bar_row1, text="加载", command=load_d).pack(side="left", padx=4)
+        ttk.Button(bar_row1, text="重新生成今日", command=regen).pack(side="left", padx=4)
+
         def open_html():
-            try:
-                hp = core.make_daily_report_html(dvar.get().strip())
-                platform_utils.open_path(hp)
-            except Exception as e:
-                messagebox.showerror("HTML 日报", str(e), parent=win)
-        ttk.Button(bar, text="打开 HTML 日报", style="Accent.TButton", command=open_html).pack(side="right", padx=(6, 0))
+            self._open_daily_html(dvar.get().strip(), parent=win)
+
         def share_img():
             if media_tools is None:
                 messagebox.showinfo("分享图", "media_tools 模块不可用", parent=win)
@@ -2750,7 +3251,7 @@ class App:
                     messagebox.showinfo("分享图", "需要 Pillow 才能生成分享图（打包版已内置）。", parent=win)
             except Exception as e:
                 messagebox.showerror("分享图", str(e), parent=win)
-        ttk.Button(bar, text="分享图", command=share_img).pack(side="right", padx=(6, 0))
+
         def print_pdf():
             try:
                 hp = core.make_daily_report_html(dvar.get().strip())
@@ -2758,16 +3259,26 @@ class App:
                 res = (media_tools.html_to_pdf_via_browser(hp, pdf, run=True)
                        if media_tools else {"ok": False})
                 if res.get("ok"):
+                    core.log("PDF 已生成", f"{os.path.basename(pdf)}，{res.get('pages') or '?'} 页，尝试 {res.get('attempts') or 1} 次")
                     platform_utils.open_path(pdf)
                 else:
                     platform_utils.open_path(hp)
-                    messagebox.showinfo("打印 PDF", "未探测到 Edge/Chrome 或生成失败，已打开 HTML 日报，请用浏览器 Ctrl+P 另存 PDF。", parent=win)
+                    detail = str(res.get("error") or res.get("fallback") or "未探测到 Edge/Chrome")
+                    messagebox.showwarning(
+                        "打印 PDF 未完整生成",
+                        f"{detail}\n\n已打开 HTML 日报，可用浏览器 Ctrl+P 另存 PDF；"
+                        "若反复失败，请把这条提示截图反馈。", parent=win)
             except Exception as e:
                 messagebox.showerror("打印 PDF", str(e), parent=win)
-        ttk.Button(bar, text="打印 PDF", command=print_pdf).pack(side="right", padx=(6, 0))
-        ttk.Button(bar, text="复制 Markdown", command=copy_md).pack(side="right")
-        ttk.Button(bar, text="打开所在目录", command=lambda: platform_utils.open_path(core.REPORT_DIR)).pack(side="right", padx=6)
-        render_md(open(p, encoding="utf-8").read())
+
+        ttk.Button(bar_row2, text="打开 HTML 日报", style="Accent.TButton", command=open_html).pack(side="left")
+        ttk.Button(bar_row2, text="打印 PDF", command=print_pdf).pack(side="left", padx=6)
+        ttk.Button(bar_row2, text="分享图", command=share_img).pack(side="left")
+        ttk.Button(bar_row2, text="复制 Markdown", command=copy_md).pack(side="left", padx=6)
+        ttk.Button(bar_row2, text="打开所在目录",
+                   command=lambda: platform_utils.open_path(core.REPORT_DIR)).pack(side="left")
+        with open(p, encoding="utf-8") as _f:
+            render_md(_f.read())
 
     # ---------------- 添加公众号（多页签） ----------------
     def _dialog_icon(self, win):
@@ -2781,8 +3292,11 @@ class App:
     def add_mp_dialog(self, tab_index=0):
         win = tk.Toplevel(self.root)
         win.title("公众号中心")
-        win.geometry("980x680")
-        win.minsize(900, 620)
+        _s = getattr(self, "ui_scale", 1.0)
+        _w = min(int(1020 * _s), win.winfo_screenwidth() - 40)
+        _h = min(int(740 * _s), win.winfo_screenheight() - 60)
+        win.geometry(f"{_w}x{_h}")
+        win.minsize(min(900, _w), min(640, _h))
         win.transient(self.root)
         win.configure(bg=CARD)
         self._dialog_icon(win)
@@ -2791,10 +3305,28 @@ class App:
         mp_header.pack(fill="x", padx=16, pady=(14, 10))
         tk.Label(mp_header, text="公众号中心", bg=SOFT_BLUE, fg=FG,
                  font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
-        tk.Label(mp_header, text="扫码后自动同步微信读书书架 · 已添加公众号即时标记 · 无需手动复制 Cookie",
+        tk.Label(mp_header, text="默认免登录添加：搜索公众号 / 粘贴链接 / 手动添加；微信读书扫码为可选方式（同步书架时再用）",
+                 bg=SOFT_BLUE, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(0, 2))
+        _weread_logged = bool(core.get_cfg().get("weread_cookie"))
+        tk.Label(mp_header,
+                 text=("微信读书：已保存登录状态（可选功能，书架同步可用）" if _weread_logged
+                       else "微信读书：未登录（不影响免登录添加；需要同步书架时再到「微信读书扫码（可选）」页签登录）"),
                  bg=SOFT_BLUE, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=14, pady=(0, 10))
         nb = ttk.Notebook(win)
         nb.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self._mp_notebook = nb
+        # 页签顺序（v1.6.3 免登录优先）：0 搜索 / 1 粘贴链接 / 2 手动添加 / 3 已订阅管理 / 4 微信读书扫码（可选）
+        # 先按此顺序建页签框，下方各段只负责填充内容，填充顺序不影响页签顺序。
+        tab_search = tk.Frame(nb, bg=CARD)
+        nb.add(tab_search, text="搜索公众号")
+        tab_link = tk.Frame(nb, bg=CARD)
+        nb.add(tab_link, text="粘贴链接")
+        tab_name = tk.Frame(nb, bg=CARD)
+        nb.add(tab_name, text="手动添加")
+        tab_mgr = tk.Frame(nb, bg=CARD)
+        nb.add(tab_mgr, text="已订阅管理")
+        tab_qr = tk.Frame(nb, bg=CARD)
+        nb.add(tab_qr, text="扫码同步（可选）")
 
         qr_state = {"session": None, "gen": 0, "items": [], "filtered": []}
 
@@ -2814,10 +3346,8 @@ class App:
         win.protocol("WM_DELETE_WINDOW", lambda: (stop_qr(), win.destroy()))
         win.bind("<Destroy>", lambda e: stop_qr() if e.widget == win else None)
 
-        # ===== Tab 0: 扫码授权 + 勾选 =====
-        tab_qr = tk.Frame(nb, bg=CARD)
-        nb.add(tab_qr, text="  微信扫码·勾选公众号（推荐）  ")
-        tk.Label(tab_qr, text="说明：扫码授权用于登录微信读书以同步「我关注的公众号」。如果目标公众号不在书架，请用第 2 个页签「粘贴文章链接」，免登录直接添加全网任意公众号。",
+        # ===== Tab 4: 微信读书扫码（可选）扫码授权 + 勾选 =====
+        tk.Label(tab_qr, text="说明：这是可选方式——扫码登录微信读书后同步「我关注的公众号」。不扫码也能用「搜索公众号 / 粘贴链接 / 手动添加」免登录添加全网任意公众号。",
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), wraplength=930, justify="left").pack(side="bottom", anchor="w", padx=14, pady=(2, 8))
         body_qr = tk.Frame(tab_qr, bg=CARD)
         body_qr.pack(fill="both", expand=True)
@@ -2827,9 +3357,9 @@ class App:
         left_qr.pack_propagate(False)
         tk.Label(left_qr, text="① 手机微信扫码授权", bg=SOFT_GREY, fg=FG, font=FONT_BOLD).pack(pady=(12, 4))
         tk.Label(left_qr, text="登录微信读书接口以读取关注的公众号", bg=SOFT_GREY, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(pady=(0, 8))
-        qr_canvas = tk.Canvas(left_qr, width=244, height=244, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        qr_canvas = tk.Canvas(left_qr, width=208, height=208, bg="white", highlightthickness=1, highlightbackground=BORDER)
         qr_canvas.pack(pady=4)
-        qr_canvas.create_text(122, 122, text="正在生成二维码…", fill=MUTED, font=FONT_MAIN)
+        qr_canvas.create_text(104, 104, text="正在生成二维码…", fill=MUTED, font=FONT_MAIN)
         v_qr_status = tk.StringVar(value="准备扫码…")
         v_qr_detail = tk.StringVar(value="正在准备微信读书连接")
         status_card = tk.Frame(left_qr, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -2842,7 +3372,8 @@ class App:
                      anchor="w", padx=10, pady=(0, 8))
 
         btn_qr = tk.Frame(left_qr, bg=SOFT_GREY)
-        btn_qr.pack(pady=(4, 8))
+        # 先占底部空间：旧版按钮排在状态卡后，125% 缩放下被窗口底部吞掉
+        btn_qr.pack(side="bottom", fill="x", padx=8, pady=(4, 10))
 
         right_qr = tk.Frame(body_qr, bg=CARD)
         right_qr.pack(side="left", fill="both", expand=True, padx=(4, 8), pady=8)
@@ -2866,7 +3397,7 @@ class App:
         lb_qr.configure(yscrollcommand=lsb.set)
         lb_qr.pack(side="left", fill="both", expand=True)
         lsb.pack(side="right", fill="y")
-        qr_empty = tk.Label(lb_frame, text="公众号列表将在这里显示\n\n扫码成功后自动加载；如果书架为空，\n可在微信读书关注公众号后点「重新读取」。",
+        qr_empty = tk.Label(lb_frame, text="公众号列表将在这里显示\n\n扫码成功后自动加载书架；不扫码可直接用\n「搜索公众号 / 粘贴链接 / 手动添加」免登录添加。",
                             bg=SOFT_GREY, fg=MUTED, font=("Microsoft YaHei UI", 10),
                             justify="center", wraplength=330)
         qr_empty.place(relx=0.5, rely=0.45, anchor="center")
@@ -2914,8 +3445,8 @@ class App:
                         return
                     def failed():
                         v_qr_status.set("暂时无法读取公众号")
-                        v_qr_detail.set("请扫码重新登录，或点「不扫码·直接读书架」重试")
-                        qr_empty.configure(text="读取失败\n\n请扫描左侧二维码重新登录，\n或切换到「粘贴文章链接」免登录添加。")
+                        v_qr_detail.set("可扫码重新登录重试；也可以直接用搜索/粘贴链接/手动添加免登录添加，不必登录")
+                        qr_empty.configure(text="读取失败\n\n可扫描左侧二维码重新登录，\n或切换到「搜索公众号 / 粘贴链接 / 手动添加」免登录添加。")
                         qr_empty.lift()
                     ui_call(win, failed)
                     return
@@ -2926,7 +3457,7 @@ class App:
                     qr_state["items"] = items
                     v_qr_status.set(f"已同步 {len(items)} 个公众号" if items else "书架中暂无公众号")
                     v_qr_detail.set("未添加的已默认勾选，确认后点击右下角添加" if items else "请先在微信读书关注公众号，然后重新读取")
-                    qr_empty.configure(text="书架中暂无公众号\n\n请先在微信读书关注公众号后重新读取，\n或使用「粘贴文章链接」直接添加。")
+                    qr_empty.configure(text="书架中暂无公众号\n\n可先在微信读书关注公众号后重新读取，\n或使用「搜索公众号 / 粘贴链接 / 手动添加」免登录添加。")
                     apply_qr_filter()
                     core.log("公众号书架已同步", f"共 {len(items)} 个公众号")
                     self.refresh_ui()
@@ -2940,7 +3471,7 @@ class App:
             sess = WereadQRLogin()
             qr_state["session"] = sess
             qr_canvas.delete("all")
-            qr_canvas.create_text(122, 122, text="正在获取二维码…", fill=MUTED, font=FONT_MAIN)
+            qr_canvas.create_text(104, 104, text="正在获取二维码…", fill=MUTED, font=FONT_MAIN)
             v_qr_status.set("正在连接微信服务器…")
             v_qr_detail.set("正在获取本次登录二维码")
 
@@ -2954,7 +3485,7 @@ class App:
                     return
 
                 def draw():
-                    draw_qr(qr_canvas, url, 244)
+                    draw_qr(qr_canvas, url, 208)
                     v_qr_status.set("请用微信「扫一扫」扫码")
                     v_qr_detail.set("扫码后在手机上确认登录，公众号会自动显示")
                 ui_call(win, draw)
@@ -3024,17 +3555,34 @@ class App:
         ttk.Button(act_qr, text="清空选择", command=lambda: lb_qr.selection_clear(0, "end")).pack(side="left", padx=6)
         ttk.Button(act_qr, text="添加勾选的公众号", style="Accent.TButton", command=add_selected_qr).pack(side="right")
 
-        # ===== Tab 1: 粘贴文章链接（免登录） =====
-        tab_link = tk.Frame(nb, bg=CARD)
-        nb.add(tab_link, text="  粘贴文章链接（免登录·免关注）  ")
+        # ===== Tab 1: 粘贴链接（免登录） =====
         tk.Label(tab_link, text="粘贴任意公众号文章链接，自动反查公众号名称与 ID（支持一次粘贴多条）",
                  bg=CARD, fg=FG, font=("Microsoft YaHei UI", 11, "bold")).pack(anchor="w", padx=16, pady=(14, 4))
         tk.Label(tab_link, text="获取方法：在微信里打开该公众号任意一篇文章 → 右上角「···」→「复制链接」→ 回到这里 Ctrl+V 粘贴。\n"
                                 "优点：无需 Cookie、无需先在微信读书关注、可以添加全网任意公众号！",
                  bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 8))
-        t_links = tk.Text(tab_link, height=6, wrap="word", font=("Consolas", 10), bg=INPUT, fg=FG,
+        t_links = tk.Text(tab_link, height=4, wrap="word", font=("Consolas", 10), bg=INPUT, fg=FG,
                           highlightthickness=1, highlightbackground=BORDER, relief="flat")
         t_links.pack(fill="x", padx=16)
+        # 解析按钮紧贴输入框（旧版在预览框下方，125% 下被吞，看不到提交入口）
+        link_bar = tk.Frame(tab_link, bg=CARD)
+        link_bar.pack(fill="x", padx=16, pady=(8, 0))
+        btn_parse = ttk.Button(link_bar, text="解析并添加", style="Accent.TButton",
+                               command=lambda: run_link_parse())
+        btn_parse.pack(side="left")
+        ttk.Button(link_bar, text="清空输入", style="Soft.TButton",
+                   command=lambda: (t_links.delete("1.0", "end"),
+                                    v_link_status.set("已清空，粘贴链接后点「解析并添加」"))).pack(side="left", padx=8)
+        v_link_status = tk.StringVar(value="粘贴链接后点「解析并添加」（粘贴公众号链接会自动解析）")
+        tk.Label(link_bar, textvariable=v_link_status, bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
+        def _auto_parse(_e=None):
+            def _check():
+                txt = t_links.get("1.0", "end")
+                if "mp.weixin.qq.com" in txt:
+                    run_link_parse()
+            win.after(350, _check)
+        t_links.bind("<<Paste>>", _auto_parse)
 
         res_head = tk.Frame(tab_link, bg=CARD)
         res_head.pack(fill="x", padx=16, pady=(10, 4))
@@ -3043,7 +3591,7 @@ class App:
         tk.Label(res_head, text="选中一行后可读取原文、打开公众号主页或复制 ID", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="right")
 
-        res_tree = ttk.Treeview(tab_link, columns=("name", "id", "status"), show="headings", height=6)
+        res_tree = ttk.Treeview(tab_link, columns=("name", "id", "status"), show="headings", height=4)
         for cid, txt, w in (("name", "公众号名称", 240), ("id", "公众号 ID", 230), ("status", "状态", 300)):
             res_tree.heading(cid, text=txt)
             res_tree.column(cid, width=w, anchor="w")
@@ -3054,7 +3602,7 @@ class App:
 
         act_link = tk.Frame(tab_link, bg=CARD)
         act_link.pack(fill="x", padx=16, pady=8)
-        preview = tk.Text(tab_link, height=9, wrap="word", font=FONT_MAIN, bg=INPUT, fg=FG, relief="flat",
+        preview = tk.Text(tab_link, height=5, wrap="word", font=FONT_MAIN, bg=INPUT, fg=FG, relief="flat",
                           highlightthickness=1, highlightbackground=BORDER)
         preview.pack(fill="both", expand=True, padx=16, pady=(0, 12))
 
@@ -3136,8 +3684,11 @@ class App:
         def run_link_parse():
             txt = t_links.get("1.0", "end").strip()
             if not txt:
+                v_link_status.set("请先粘贴至少一个公众号文章链接")
                 messagebox.showinfo("提示", "请先粘贴至少一个公众号文章链接", parent=win)
                 return
+            btn_parse.configure(state="disabled", text="解析中…")
+            v_link_status.set("正在解析链接，请稍候…")
             res_tree.delete(*res_tree.get_children())
             link_records.clear()
             preview.configure(state="normal")
@@ -3146,8 +3697,15 @@ class App:
             preview.configure(state="disabled")
 
             def job():
-                results = core.add_mps_from_text_urls(txt)
-                extra = core.parse_link_details(txt)
+                try:
+                    results = core.add_mps_from_text_urls(txt)
+                    extra = core.parse_link_details(txt)
+                except Exception as e:
+                    def fail():
+                        btn_parse.configure(state="normal", text="解析并添加")
+                        v_link_status.set(f"解析失败：{str(e)[:80]}，请检查链接后重试")
+                    ui_call(win, fail)
+                    return
 
                 def show():
                     res_tree.delete(*res_tree.get_children())
@@ -3162,22 +3720,20 @@ class App:
                                                 "url": rec.get("url", ""), "home": rec.get("home", "")}
                     if not results:
                         preview.insert("end", "没有解析到可识别的公众号文章链接。")
+                        v_link_status.set("未解析到公众号链接，请确认粘贴的是 mp.weixin.qq.com 文章链接")
+                    else:
+                        ok_n = sum(1 for ok, _l, _m in results if ok)
+                        v_link_status.set(f"解析完成：成功添加 {ok_n} 个，失败 {len(results) - ok_n} 个（详情见下方结果）")
+                    btn_parse.configure(state="normal", text="解析并添加")
                     preview.configure(state="disabled")
                 ui_call(win, show)
             threading.Thread(target=job, daemon=True).start()
 
-        lb1 = tk.Frame(tab_link, bg=CARD)
-        lb1.pack(fill="x", padx=16, pady=(8, 6))
-        ttk.Button(lb1, text="解析并添加", style="Accent.TButton", command=run_link_parse).pack(side="left")
-        ttk.Button(lb1, text="清空输入", style="Soft.TButton", command=lambda: t_links.delete("1.0", "end")).pack(side="left", padx=8)
-
-        # ===== Tab 3: 搜索公众号（多通道） =====
-        tab_search = tk.Frame(nb, bg=CARD)
-        nb.add(tab_search, text="  搜索公众号（多通道）  ")
-        tk.Label(tab_search, text="按名称搜索公众号：同时查询「已订阅列表」「微信读书书架」「搜狗微信」",
+        # ===== Tab 0: 搜索公众号（免登录，多通道） =====
+        tk.Label(tab_search, text="按名称搜索公众号（免登录）：同时查询「已订阅列表」「微信读书书架」「搜狗微信」",
                  bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 4))
         tk.Label(tab_search, text="也可以直接粘贴公众号主页链接（mp.weixin.qq.com/mp/profile_ext?action=home&__biz=...），"
-                                  "软件会自动解析出公众号 ID 并添加。",
+                                  "软件会自动解析出公众号 ID 并添加。未登录微信读书时书架通道无结果属正常，不影响免登录添加。",
                  bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 8))
         r_s = tk.Frame(tab_search, bg=CARD)
         r_s.pack(fill="x", padx=16)
@@ -3186,7 +3742,10 @@ class App:
         ttk.Button(r_s, text="搜索", style="Accent.TButton", command=lambda: do_search(e_sname.get().strip())).pack(side="left", padx=8)
         ttk.Button(r_s, text="按主页链接添加", command=lambda: do_home(e_sname.get().strip())).pack(side="left")
 
-        lbl_sinfo = tk.Label(tab_search, text="", bg=CARD, fg=MUTED, justify="left", wraplength=920)
+        lbl_sinfo = tk.Label(tab_search,
+                             text=("" if core.get_cfg().get("weread_cookie") else
+                                   "未登录微信读书：仍可免登录搜索与添加（已订阅/搜狗通道）；书架通道需到「微信读书扫码（可选）」登录后才有结果。"),
+                             bg=CARD, fg=MUTED, justify="left", wraplength=920)
         lbl_sinfo.pack(anchor="w", padx=16, pady=(6, 4))
         tree_s = ttk.Treeview(tab_search, columns=("name", "id", "src", "wechat"), show="headings", height=8)
         for cid, txt, w in (("name", "公众号名称", 260), ("id", "公众号 ID", 230),
@@ -3214,6 +3773,8 @@ class App:
                     msg = f"共找到 {len(results)} 个结果"
                     if errors:
                         msg += "　（" + "；".join(errors[:2]) + "）"
+                    if not core.get_cfg().get("weread_cookie"):
+                        msg += "　未登录微信读书时书架通道无结果属正常，可直接添加搜到的结果，或用「粘贴链接 / 手动添加」。"
                     lbl_sinfo.configure(text=msg, fg=FG if results else RED)
                 ui_call(win, show)
             threading.Thread(target=job, daemon=True).start()
@@ -3247,7 +3808,7 @@ class App:
                 return
             recs = []
             for i in sel:
-                r = found_records.get(sel[i])
+                r = found_records.get(i)
                 if not r:
                     continue
                 if r["id"].startswith("sogou:"):
@@ -3255,7 +3816,8 @@ class App:
                         "需要手动添加",
                         f"「{r['name']}」来自搜狗微信（微信号：{r.get('wechat_id') or '未知'}）。\n"
                         "搜狗只提供名称与微信号，无法反查公众号 ID。\n"
-                        "请在微信「搜一搜」里用该微信号找到公众号，再回到「粘贴文章链接」页签添加。",
+                        "可到「手动添加」页签填名称 + 该微信号免登录添加；"
+                        "或在微信「搜一搜」找到公众号后，复制任意文章链接到「粘贴链接」页签添加。",
                         parent=win)
                     continue
                 recs.append({"id": r["id"], "name": r["name"], "tier": core.guess_tier(r["name"])})
@@ -3268,14 +3830,107 @@ class App:
         bar_s = tk.Frame(tab_search, bg=CARD)
         bar_s.pack(fill="x", padx=16, pady=(6, 12))
         ttk.Button(bar_s, text="添加选中", style="Accent.TButton", command=add_found).pack(side="left")
-        tk.Label(bar_s, text="提示：搜狗通道只给名称与微信号，需在微信里搜微信号完成添加",
+        tk.Label(bar_s, text="提示：搜狗通道只给名称与微信号，可到「手动添加」页签填名称+微信号添加",
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=12)
 
-        # ===== Tab 2: 书架名称匹配 / 手动 ID =====
-        tab_name = tk.Frame(nb, bg=CARD)
-        nb.add(tab_name, text="  按名称匹配书架 / 手动ID  ")
-        tk.Label(tab_name, text="方式一：按名称匹配微信读书书架（需已关注该公众号，且 Cookie 有效）",
-                 font=FONT_BOLD, bg=CARD, fg=FG).pack(anchor="w", padx=16, pady=(14, 6))
+        # ===== Tab 2: 手动添加（免登录）+ 书架匹配（可选，需登录） =====
+        tk.Label(tab_name, text="方式一：手动添加（免登录）", font=FONT_BOLD, bg=CARD, fg=FG).pack(
+            anchor="w", padx=16, pady=(14, 4))
+        tk.Label(tab_name,
+                 text="填公众号名称 + 标识即可添加。标识支持：MP_WXS_ 开头 ID、纯数字 fakeid、"
+                      "__biz（biz 参数）、微信号（如 gh_ 开头或自定义微信号）。仅填微信号时先保存为待补全，拿到文章/主页链接后再补全 ID。",
+                 bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 8))
+        r2 = tk.Frame(tab_name, bg=CARD)
+        r2.pack(fill="x", padx=16, pady=6)
+        tk.Label(r2, text="名称：", bg=CARD, fg=FG).pack(side="left")
+        e_n2 = ttk.Entry(r2, width=22)
+        e_n2.pack(side="left", padx=(2, 10))
+        tk.Label(r2, text="标识（MP_WXS_/数字/biz/微信号）：", bg=CARD, fg=FG).pack(side="left")
+        e_id = ttk.Entry(r2, width=30)
+        e_id.pack(side="left", padx=(2, 10))
+
+        out_name = tk.Text(tab_name, height=6, wrap="word", font=FONT_MAIN, bg=SOFT_GREY, relief="flat")
+        out_name.pack(fill="x", padx=16, pady=8)
+
+        def say_name(t):
+            out_name.insert("end", t + "\n")
+            out_name.see("end")
+
+        def do_manual():
+            nm, ident = e_n2.get().strip(), e_id.get().strip()
+            if not nm:
+                say_name("请填写公众号名称")
+                messagebox.showinfo("手动添加", "请填写公众号名称", parent=win)
+                return
+            if not ident:
+                say_name("请填写标识：MP_WXS_ 开头 ID、纯数字 fakeid、biz 或微信号")
+                messagebox.showinfo("手动添加", "请填写公众号标识（MP_WXS_/数字/biz/微信号）", parent=win)
+                return
+            fn = getattr(core, "add_mp_manual", None)
+            if callable(fn):
+                try:
+                    res = fn(nm, ident)
+                except Exception as e:
+                    say_name(f"手动添加失败：{e}")
+                    messagebox.showerror("手动添加失败", str(e)[:200], parent=win)
+                    return
+                # add_mp_manual 返回值容错：(ok,msg) / dict / bool / 新增数 / ID 字符串 / None
+                if isinstance(res, (tuple, list)):
+                    if res and isinstance(res[0], bool):
+                        ok = res[0]
+                        msg = str(res[1]) if len(res) > 1 and res[1] else (
+                            f"已添加：{nm or ident}（{ident}）" if ok else "手动添加失败")
+                    elif res:
+                        ok, msg = True, f"已添加：{nm or ident}（{res[0]}）"
+                    else:
+                        ok, msg = True, f"已添加：{nm or ident}（{ident}）"
+                elif isinstance(res, dict):
+                    ok = bool(res.get("ok", True))
+                    detail = str(res.get("msg") or res.get("message") or res.get("guidance") or "")
+                    msg = f"{res.get('name') or nm}（{res.get('id') or ident}）"
+                    msg = f"已添加：{msg}。{detail}" if detail else f"已添加：{msg}"
+                elif isinstance(res, bool):
+                    ok = res
+                    msg = f"已添加：{nm or ident}（{ident}）" if ok else "手动添加失败，请检查标识是否正确"
+                elif isinstance(res, int):
+                    ok, msg = True, f"已添加：{nm or ident}（{ident}），新增 {res} 条（0 表示此前已订阅）"
+                elif isinstance(res, str) and res:
+                    ok, msg = True, f"已添加：{nm or ident}（{res}）"
+                else:
+                    ok, msg = True, f"已添加：{nm or ident}（{ident}）"
+                say_name(msg)
+                if ok:
+                    e_id.delete(0, "end")
+                    reload_mgr()
+                    self.refresh_ui()
+                else:
+                    messagebox.showerror("手动添加失败", msg, parent=win)
+                return
+            # core 尚无 add_mp_manual 时的降级：仅 MP_WXS_/纯数字可直接入库。
+            mid = "MP_WXS_" + ident if ident.isdigit() else ident
+            if mid.startswith("MP_WXS_") and len(mid) >= 10:
+                name = nm or mid.replace("MP_WXS_", "公众号_")
+                core.add_mp_records([{"id": mid, "name": name, "tier": core.guess_tier(name)}])
+                say_name(f"已添加：{name}（{mid}）")
+                e_id.delete(0, "end")
+                reload_mgr()
+                self.refresh_ui()
+            else:
+                msg = ("当前版本暂不支持用 biz/微信号手动添加，请改用「搜索公众号」或"
+                       "「粘贴链接」免登录添加（无需登录微信读书）。")
+                say_name(msg)
+                messagebox.showinfo("手动添加", msg, parent=win)
+
+        ttk.Button(r2, text="手动添加", style="Accent.TButton", command=do_manual).pack(side="left")
+
+        ttk.Separator(tab_name, orient="horizontal").pack(fill="x", padx=16, pady=12)
+        tk.Label(tab_name, text="方式二：按名称匹配微信读书书架（可选，需已登录微信读书）",
+                 font=FONT_BOLD, bg=CARD, fg=FG).pack(anchor="w", padx=16, pady=(0, 4))
+        tk.Label(tab_name,
+                 text=("已保存微信读书登录状态，可匹配书架中的公众号。" if core.get_cfg().get("weread_cookie")
+                       else "未登录微信读书：书架匹配暂不可用，但不影响上面的免登录手动添加；"
+                            "需要时到「微信读书扫码（可选）」页签登录。"),
+                 bg=CARD, fg=MUTED, justify="left", wraplength=920).pack(anchor="w", padx=16, pady=(0, 6))
         r1 = tk.Frame(tab_name, bg=CARD)
         r1.pack(fill="x", padx=16)
         e_name = ttk.Entry(r1, width=28)
@@ -3285,17 +3940,15 @@ class App:
         c_tier.set("自动分级")
         c_tier.pack(side="left", padx=8)
 
-        out_name = tk.Text(tab_name, height=7, wrap="word", font=FONT_MAIN, bg=SOFT_GREY, relief="flat")
-        out_name.pack(fill="x", padx=16, pady=8)
-
-        def say_name(t):
-            out_name.insert("end", t + "\n")
-            out_name.see("end")
-
         def do_by_name():
             name = e_name.get().strip()
             if not name:
                 say_name("请输入公众号名称")
+                return
+            if not core.get_cfg().get("weread_cookie"):
+                say_name("未登录微信读书，书架匹配不可用（不阻断免登录添加）："
+                         "请用上面的「手动添加」，或「搜索公众号 / 粘贴链接」；"
+                         "需要书架同步时到「微信读书扫码（可选）」页签登录。")
                 return
             say_name(f"正在查询微信读书书架，匹配「{name}」…")
 
@@ -3303,7 +3956,9 @@ class App:
                 try:
                     shelf = core.weread_shelf_mps(force=True)
                 except Exception as e:
-                    ui_call(win, lambda: say_name(f"读取书架失败：{e}\n建议改用「微信扫码·勾选公众号」或「粘贴文章链接」"))
+                    ui_call(win, lambda: say_name(
+                        f"读取书架失败：{e}\n建议改用「搜索公众号 / 粘贴链接 / 手动添加」（均免登录），"
+                        "或到「微信读书扫码（可选）」重新登录后重试"))
                     return
                 k = name.lower()
                 matched = [x for x in shelf if k in x["name"].lower() or x["name"].lower() in k]
@@ -3316,40 +3971,15 @@ class App:
                     tier = None if c_tier.get() == "自动分级" else c_tier.get().split("（")[0].strip()
                     records.append({"id": x["id"], "name": x["name"], "tier": tier or core.guess_tier(x["name"])})
                 n = core.add_mp_records(records)
-                ui_call(win, lambda: say_name(f"已匹配 {len(matched)} 个，新增 {n} 个：" + "、".join(x["name"] for x in matched)))
+                ui_call(win, lambda: (say_name(f"已匹配 {len(matched)} 个，新增 {n} 个：" +
+                                               "、".join(x["name"] for x in matched)),
+                                      reload_mgr(), self.refresh_ui()))
             threading.Thread(target=job, daemon=True).start()
 
-        ttk.Button(r1, text="按名称添加", command=do_by_name).pack(side="left", padx=4)
+        ttk.Button(r1, text="按名称匹配添加", command=do_by_name).pack(side="left", padx=4)
 
-        ttk.Separator(tab_name, orient="horizontal").pack(fill="x", padx=16, pady=12)
-        tk.Label(tab_name, text="方式二：手动填 MP_WXS_ ID 或纯数字 fakeid", font=FONT_BOLD, bg=CARD, fg=FG).pack(anchor="w", padx=16)
-        r2 = tk.Frame(tab_name, bg=CARD)
-        r2.pack(fill="x", padx=16, pady=6)
-        e_id = ttk.Entry(r2, width=28)
-        e_id.insert(0, "MP_WXS_")
-        e_id.pack(side="left")
-        e_n2 = ttk.Entry(r2, width=20)
-        e_n2.pack(side="left", padx=8)
-
-        def do_manual():
-            mid, nm = e_id.get().strip(), e_n2.get().strip()
-            if mid.isdigit():
-                mid = "MP_WXS_" + mid
-            if not mid.startswith("MP_WXS_") or len(mid) < 10:
-                say_name("需要 MP_WXS_ 开头的 ID（或纯数字编号）")
-                return
-            if not nm:
-                nm = mid.replace("MP_WXS_", "公众号_")
-            core.add_mp_records([{"id": mid, "name": nm, "tier": core.guess_tier(nm)}])
-            say_name(f"已添加：{nm}（{mid}）")
-            e_n2.delete(0, "end")
-
-        ttk.Button(r2, text="手动添加", command=do_manual).pack(side="left")
-
-        # ===== Tab 3: 已添加公众号管理 =====
-        tab_mgr = tk.Frame(nb, bg=CARD)
-        nb.add(tab_mgr, text="  已添加公众号管理  ")
-        tk.Label(tab_mgr, text="当前订阅的公众号列表（支持 Ctrl/Shift 多选删除）", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 6))
+        # ===== Tab 3: 已订阅管理 =====
+        tk.Label(tab_mgr, text="已订阅的公众号列表（支持 Ctrl/Shift 多选删除）", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=16, pady=(14, 6))
         mgr_list = tk.Listbox(tab_mgr, selectmode="extended", font=FONT_MAIN, activestyle="dotbox",
                               highlightthickness=1, highlightbackground=BORDER, bd=0)
         mgr_list.pack(fill="both", expand=True, padx=16)
@@ -3399,17 +4029,42 @@ class App:
         tk.Label(tab_mgr, text="提示：删除公众号只会停止后续采集，已经入库的历史文章仍会保留。", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 8)).pack(anchor="w", padx=16, pady=(0, 8))
 
+        # tab_index 语义（v1.6.3）：0 搜索（免登录，默认）/ 1 粘贴链接 / 2 手动添加 /
+        # 3 已订阅管理 / 4 微信读书扫码（可选）。主界面「添加公众号」传 0 落免登录页，
+        # 「公众号管理」传 3，扫码登录成功后传 4。
+        try:
+            tab_index = int(tab_index)
+        except Exception:
+            tab_index = 0
+        tab_index = max(0, min(4, tab_index))
         nb.select(tab_index)
         reload_mgr()
-        if tab_index == 0:
+        qr_started = {"done": False}
+
+        def ensure_qr_started():
+            """扫码页签首次显示时才启动二维码/读架，免登录页签打开不触发登录流程。"""
+            if qr_started["done"]:
+                return
+            qr_started["done"] = True
             if core.get_cfg().get("weread_cookie"):
                 qr_canvas.delete("all")
-                qr_canvas.create_text(122, 122, text="已保存登录状态\n\n可点击下方「刷新二维码」重新授权",
+                qr_canvas.create_text(104, 104, text="已保存登录状态\n\n可点击下方「刷新二维码」重新授权",
                                       fill=MUTED, font=FONT_MAIN, justify="center")
                 win.after(200, load_shelf_into_qr)
             else:
-                v_qr_detail.set("登录后会自动读取公众号，无需手动复制 Cookie")
+                v_qr_detail.set("可选：扫码登录后同步书架；不扫码也能用搜索/粘贴链接/手动添加")
                 win.after(200, start_qr_flow)
+
+        def _on_mp_tab_changed(_e=None):
+            try:
+                if nb.index(nb.select()) == 4:
+                    ensure_qr_started()
+            except Exception:
+                pass
+
+        nb.bind("<<NotebookTabChanged>>", _on_mp_tab_changed)
+        if tab_index == 4:
+            win.after(200, ensure_qr_started)
 
     # ---------------- 扫码登录独立窗口（仅刷新 Cookie） ----------------
     def qr_login_window(self):
@@ -3463,7 +4118,7 @@ class App:
                             if not win.winfo_exists():
                                 return
                             v_st.set("登录成功，正在打开公众号列表…")
-                            self.add_mp_dialog(0)
+                            self.add_mp_dialog(4)
                             win.after(300, win.destroy)
                         ui_call(win, ok_done)
                         return
@@ -3487,7 +4142,7 @@ class App:
         win.title("更新微信读书 Cookie")
         win.geometry("720x430")
         win.transient(self.root)
-        tk.Label(win, text="推荐直接使用微信扫码自动获取（点击下方按钮）；也可在浏览器登录 weread.qq.com 后按 F12 手动复制 Cookie：",
+        tk.Label(win, text="可使用微信扫码自动获取 Cookie（可选，点击下方按钮）；也可在浏览器登录 weread.qq.com 后按 F12 手动复制。添加公众号本身无需登录，见公众号中心的搜索/粘贴链接/手动添加。",
                  wraplength=690, justify="left").pack(anchor="w", padx=12, pady=(12, 6))
         ttk.Button(win, text="打开微信扫码登录（自动获取 Cookie）", style="Accent.TButton",
                    command=lambda: (win.destroy(), self.qr_login_window())).pack(anchor="w", padx=12, pady=4)
@@ -3657,8 +4312,8 @@ class App:
     def schedule_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("定时与推送设置")
-        win.geometry("700x860")
-        win.minsize(660, 760)
+        win.geometry("720x950")
+        win.minsize(680, 850)
         win.transient(self.root)
         win.configure(bg=CARD)
         try:
@@ -3745,6 +4400,18 @@ class App:
         e_vkey.pack(side="left", padx=6)
 
         tk.Label(win, text="手机微信推送（可选，不开电脑软件看不到时推到手机）：", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w", padx=20, pady=(10, 4))
+        v_push_enabled = tk.BooleanVar(value=self._wechat_push_enabled(cfg))
+        tk.Checkbutton(win, text="微信推送总开关（关闭后定时/手动生成都不推微信，仅桌面提醒）",
+                       variable=v_push_enabled, bg=CARD, fg=FG, font=FONT_BOLD,
+                       anchor="w", padx=20).pack(fill="x")
+        v_push_on_gen = tk.BooleanVar(value=bool(cfg.get("push_on_report_generated", True)))
+        tk.Checkbutton(win, text="日报生成后自动推送到微信（手动生成/重新生成/定时生成均适用；总开关关闭时不推）",
+                       variable=v_push_on_gen, bg=CARD, fg=FG, font=FONT_BOLD,
+                       anchor="w", padx=20).pack(fill="x", pady=(4, 0))
+        tk.Label(win, text="微信推送需配置下方渠道与 Key：Server酱 SendKey（sct.ftqq.com 微信扫码登录后复制），"
+                           "PushPlus 填 Token，企业微信填群机器人 Webhook。未配置时日报只在电脑端弹窗提醒。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), justify="left",
+                 wraplength=660).pack(anchor="w", padx=20, pady=(4, 6))
         ch_names = ["不推送（仅电脑提醒）", "Server酱 Turbo（推到微信服务通知，推荐）", "PushPlus（推到微信公众号）", "企业微信群机器人"]
         ch_vals = ["", "serverchan", "pushplus", "wecom"]
         cur_ch = cfg.get("push_wechat_channel") or ""
@@ -3767,7 +4434,7 @@ class App:
         help_lbl.pack(fill="x", padx=20, pady=(6, 4))
 
         tips = {
-            0: "提示：手机推送依赖电脑在早上 8 点处于开机联网且本软件在运行（可最小化到任务栏）。",
+            0: "提示：未选择推送渠道时不会推微信。想推到微信请选择 Server酱并填入 SendKey（或 PushPlus Token / 企业微信 Webhook），并打开上方微信推送总开关；推送还依赖电脑开机联网且本软件在运行（可最小化到任务栏）。",
             1: "获取方法：电脑浏览器打开 https://sct.ftqq.com ，微信扫码登录 → 复制你的 SendKey 粘贴到上面（免费版每天 5 条足够用）。",
             2: "获取方法：电脑浏览器打开 https://www.pushplus.plus ，微信扫码登录 → 复制一对的 Token 粘贴到上面。",
             3: "获取方法：企业微信群 → 右上角 ··· → 群机器人 → 添加机器人 → 复制 Webhook 地址粘贴到上面。",
@@ -3775,7 +4442,12 @@ class App:
 
         def refresh_tip(_=None):
             help_lbl.configure(text=tips[cb_ch.current()])
-        cb_ch.bind("<<ComboboxSelected>>", refresh_tip)
+
+        def on_channel_selected(_=None):
+            refresh_tip()
+            if cb_ch.current() > 0:
+                v_push_enabled.set(True)
+        cb_ch.bind("<<ComboboxSelected>>", on_channel_selected)
         refresh_tip()
 
         def do_save():
@@ -3795,6 +4467,8 @@ class App:
                 "daily_time": ts_norm,
                 "poll_minutes": poll,
                 "push_local": bool(v_local.get()),
+                "push_wechat_enabled": bool(v_push_enabled.get()),
+                "push_on_report_generated": bool(v_push_on_gen.get()),
                 "push_wechat_channel": ch_vals[cb_ch.current()],
                 "push_wechat_key": e_key.get().strip(),
                 "video_hot_enabled": bool(v_video.get()),
@@ -3822,20 +4496,38 @@ class App:
         def save_and_test_remote():
             if not do_save():
                 return
+            channel = ch_vals[cb_ch.current()]
+            if not v_push_enabled.get() or not channel or not e_key.get().strip():
+                messagebox.showerror(
+                    "微信推送测试失败",
+                    "尚未配置好微信推送：请打开「微信推送总开关」，选择推送渠道，并填入 "
+                    "Server酱 SendKey（或 PushPlus Token / 企业微信 Webhook）后再测试。",
+                    parent=win)
+                return
             # 仅重新生成当前日报并推送（不触发全量采集），几秒内验证手机微信能否收到
             def job():
                 ds = core.now_cst().strftime("%Y-%m-%d")
-                _, n = core.make_daily_report(ds)
-                ok, msg = core.push_daily_report_remote(ds, n)
+                try:
+                    _, n = core.make_daily_report(ds)
+                    self._mark_report_pushed(ds)
+                    try:
+                        ok, msg = core.push_daily_report_remote(ds, n, force=True)
+                    except TypeError:
+                        ok, msg = core.push_daily_report_remote(ds, n)
+                except Exception as e:
+                    ok, msg = False, f"微信推送测试失败：{str(e)[:150]}"
                 core.log("推送测试", msg, state="done" if ok else "error")
-                self.root.after(0, lambda: messagebox.showinfo("推送测试结果" if ok else "推送测试失败", msg, parent=win))
+                if ok:
+                    self.root.after(0, lambda: messagebox.showinfo("微信推送测试成功", msg, parent=win))
+                else:
+                    self.root.after(0, lambda: messagebox.showerror("微信推送测试失败", msg, parent=win))
             threading.Thread(target=job, daemon=True).start()
 
         btns = tk.Frame(win, bg=CARD)
         btns.pack(fill="x", padx=20, pady=(6, 10))
         ttk.Button(btns, text="保存设置", style="Accent.TButton", command=save_and_close).pack(side="left", padx=(0, 10))
-        ttk.Button(btns, text="保存并测试手机推送（不重采集）", command=save_and_test_remote).pack(side="left", padx=4)
-        ttk.Button(btns, text="测试完整定时流程（含采集）", command=lambda: (do_save(), win.destroy(), self.trigger_full_push_test())).pack(side="left", padx=4)
+        ttk.Button(btns, text="保存并测试微信推送（生成今日日报并推送，不重新采集）", command=save_and_test_remote).pack(side="left", padx=4)
+        ttk.Button(btns, text="测试完整定时流程（含采集+微信推送）", command=lambda: (do_save(), win.destroy(), self.trigger_full_push_test())).pack(side="left", padx=4)
 
     def help_dialog(self):
         win = tk.Toplevel(self.root)
@@ -3847,17 +4539,19 @@ class App:
             "快速上手三步走\n\n"
             "1. 配置 AI 打分：点右上角「API Key 设置」填入 DeepSeek API Key（platform.deepseek.com 申请）。\n"
             "   不填 Key 也能采集 RSS 文章，只是没有 AI 评分和详细摘要。\n\n"
-            "2. 添加公众号（三种方式任选，都在「添加公众号」里）：\n"
-            "   • 微信扫码授权（推荐）：用手机微信扫弹窗里的二维码，登录后自动列出你在微信读书关注的\n"
-            "     全部公众号，点击勾选你需要的即可，Cookie 也会自动保存。\n"
-            "   • 粘贴文章链接（最省事、免登录）：复制目标公众号任意一篇文章的链接粘贴进去，\n"
+            "2. 添加公众号（默认免登录，都在「添加公众号」里）：\n"
+            "   • 搜索公众号（免登录）：按名称搜索，选中结果即可添加。\n"
+            "   • 粘贴链接（免登录）：复制目标公众号任意一篇文章的链接粘贴进去，\n"
             "     自动识别公众号 ID 与名称，无需 Cookie、无需先关注。\n"
-            "   • 名称匹配书架 / 手动 ID：适合已熟悉微信读书接口的用户。\n\n"
+            "   • 手动添加（免登录）：填名称 + MP_WXS_/数字/biz/微信号即可添加。\n"
+            "   • 微信读书扫码（可选）：需要同步你在微信读书关注的书架时再扫码登录，\n"
+            "     登录后可勾选书架公众号，Cookie 会自动保存。\n\n"
             "3. 定时推送（默认每天早上 8 点）：\n"
             "   • 默认「每天定时推送一次」模式，平时不自动反复搜索，避免打扰。\n"
             "   • 到点自动先采集最新资讯，再生成近 24 小时精选日报，电脑右下角弹通知卡片并打开日报。\n"
-            "   • 在「定时与推送设置」里可修改推送时间、勾选开机自启，或填入 Server酱 / PushPlus / 企业微信\n"
-            "     Key 把日报推到手机微信。\n"
+            "   • 手动生成/重新生成/定时完成都会弹窗提醒，可直接打开 HTML 日报。\n"
+            "   • 在「定时与推送设置」里可修改推送时间、勾选开机自启，打开微信推送总开关并填入\n"
+            "     Server酱 SendKey / PushPlus Token / 企业微信 Webhook，把日报推到手机微信。\n"
             "   • 点「立即采集并分析」可随时手动抓一轮；点「查看今日日报」查看精简可点击链接的日报。\n\n"
             "隐私说明：API Key 与 Cookie 仅保存在本软件所在目录的 config.json，不上传任何第三方。"
         )

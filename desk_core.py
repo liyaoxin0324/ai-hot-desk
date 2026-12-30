@@ -79,6 +79,8 @@ DEFAULT_CFG = {
     "report_hour": 8,
     "daily_catchup": True,         # 早上开机错过当天推送时间时，上午 11 点前补推一次
     "push_local": True,            # 桌面弹通知卡片 + 自动打开日报
+    "push_wechat_enabled": True,   # 微信推送总开关（渠道/凭据为空时仍不推送）
+    "push_on_report_generated": True,  # 日报生成后自动微信推送
     "push_wechat_channel": "",     # "" / "serverchan" / "pushplus" / "wecom"
     "push_wechat_key": "",         # SendKey / PushPlus Token / 企业微信机器人 Webhook
     "video_hot_enabled": True,     # 采集视频热点（B站热门、抖音热搜话题、头条热榜）
@@ -238,6 +240,25 @@ def pop_keyword_alerts():
     return out
 
 
+def _ensure_mps_schema(conn):
+    """确保 mps 表存在且含 wechat_id/enabled 列（旧库原地迁移，不丢数据）。
+
+    wechat_id 保存仅知微信号、尚无法反查 MP_WXS_ ID 的待补全公众号；
+    这类记录 enabled=0，不参与采集。迁移可重复调用。
+    """
+    conn.execute("""CREATE TABLE IF NOT EXISTS mps (
+        id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2',
+        enabled INTEGER DEFAULT 1, wechat_id TEXT DEFAULT ''
+    )""")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(mps)")}
+    if "enabled" not in cols:
+        conn.execute("ALTER TABLE mps ADD COLUMN enabled INTEGER DEFAULT 1")
+    if "wechat_id" not in cols:
+        conn.execute("ALTER TABLE mps ADD COLUMN wechat_id TEXT DEFAULT ''")
+    conn.execute("UPDATE mps SET wechat_id='' WHERE wechat_id IS NULL")
+    conn.execute("UPDATE mps SET enabled=1 WHERE enabled IS NULL")
+
+
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -287,9 +308,7 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_learning_topic ON learning_items(topic)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_articles_favorite ON articles(favorite)")
     conn.commit()
-    conn.execute("""CREATE TABLE IF NOT EXISTS mps (
-        id TEXT PRIMARY KEY, name TEXT, tier TEXT DEFAULT 'T2', enabled INTEGER DEFAULT 1
-    )""")
+    _ensure_mps_schema(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, step TEXT, detail TEXT
     )""")
@@ -301,8 +320,13 @@ def init_db():
         pass
     cfg = get_cfg()
     for mp in cfg.get("mps", []):
-        conn.execute("INSERT OR IGNORE INTO mps(id,name,tier) VALUES(?,?,?)",
-                     (mp["id"], mp["name"], mp.get("tier", "T2")))
+        if not isinstance(mp, dict) or not mp.get("id") or not mp.get("name"):
+            continue
+        conn.execute(
+            "INSERT OR IGNORE INTO mps(id,name,tier,wechat_id,enabled) VALUES(?,?,?,?,?)",
+            (mp["id"], mp["name"], mp.get("tier", "T2"),
+             str(mp.get("wechat_id") or ""),
+             1 if mp.get("enabled", 1) else 0))
     conn.commit()
     conn.close()
 
@@ -516,6 +540,52 @@ def weread_headers():
     }
 
 
+def weread_cookie_configured(cfg=None):
+    """是否已配置微信读书登录 Cookie（只判空，不校验有效性、不联网）。"""
+    cfg = get_cfg() if cfg is None else cfg
+    return bool(str(cfg.get("weread_cookie") or "").strip())
+
+
+# 兼容别名：调用方按「是否已登录」语义取用时更直观。
+weread_logged_in = weread_cookie_configured
+
+
+def mp_no_login_guidance():
+    """未登录微信读书时公众号功能的降级说明（不绕过登录、不伪造书架结果）。"""
+    return ("提示：未配置微信读书登录，已跳过微信读书书架查询；"
+            "仍可查看已订阅与搜狗微信结果。搜狗结果只有名称/微信号、无法反查公众号 ID，"
+            "可先按微信号保存为待补全（不参与采集），或粘贴公众号文章/主页链接解析 ID；"
+            "如需书架匹配与自动采集，再扫码登录微信读书。")
+
+
+def _mp_name_from_html(page_html):
+    """从公众号公开页面 HTML 里尽力提取名称；取不到返回空串。"""
+    page_html = page_html or ""
+    for pat in (r'id=["\']js_name["\'][^>]*>(.*?)</(?:span|div|h[1-6]|p|a)>',
+                r'class=["\'][^"\']*profile_nickname[^"\']*["\'][^>]*>(.*?)</(?:span|div|h[1-6]|p)>',
+                r'var\s+nickname\s*=\s*["\']([^"\']+)["\']',
+                r'"nickname"\s*:\s*"([^"]+)"'):
+        m = re.search(pat, page_html, re.S | re.I)
+        if m:
+            name = strip_tags(m.group(1)) if "<" in m.group(1) else html_mod.unescape(m.group(1)).strip()
+            if name:
+                return name
+    return ""
+
+
+def _weread_cover_name(mp_id):
+    """用微信读书 cover 接口补公众号名；未配置 Cookie 时直接降级，绝不发请求。"""
+    if not weread_cookie_configured():
+        return ""
+    try:
+        _, raw = http_get(
+            "https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id}),
+            weread_headers(), timeout=12)
+        return (json.loads(raw.decode("utf-8", "ignore")) or {}).get("name") or ""
+    except Exception:
+        return ""
+
+
 def build_mp_link(review_id, book_id=""):
     token = str(review_id or "").strip()
     prefix = f"{book_id}_" if book_id else ""
@@ -613,16 +683,145 @@ def weread_shelf_mps(force=False):
 
 
 def add_mp_records(records):
-    """把 [{id,name,tier}] 写入 mps 表，返回新增数量。"""
+    """把 [{id,name,tier,wechat_id,enabled}] 写入 mps 表，返回新增数量。
+
+    wechat_id/enabled 可选：仅知微信号的待补全记录应传 enabled=0，
+    采集只取 enabled=1，因此待补全记录不会参与采集。旧三字段记录兼容。
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = sqlite3.connect(DB_PATH, timeout=30)
-    n = 0
-    for r in records:
-        cur = conn.execute("INSERT OR IGNORE INTO mps(id,name,tier) VALUES(?,?,?)",
-                           (r["id"], r["name"], r.get("tier") or guess_tier(r["name"])))
-        n += cur.rowcount if cur.rowcount > 0 else 0
-    conn.commit()
-    conn.close()
-    return n
+    try:
+        _ensure_mps_schema(conn)
+        n = 0
+        for r in records or []:
+            if not isinstance(r, dict) or not r.get("id") or not r.get("name"):
+                continue
+            enabled = r.get("enabled", 1)
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO mps(id,name,tier,wechat_id,enabled) VALUES(?,?,?,?,?)",
+                (str(r["id"]), str(r["name"]), r.get("tier") or guess_tier(r["name"]),
+                 str(r.get("wechat_id") or ""), 1 if enabled else 0))
+            n += cur.rowcount if cur.rowcount > 0 else 0
+        conn.commit()
+        return n
+    finally:
+        conn.close()
+
+
+def _classify_mp_identifier(identifier):
+    """把手动输入归类为 (kind, value)。
+
+    kind: mp_id（MP_WXS_数字）/ biz（__biz 原始值）/ wechat（微信号）/ url。
+    微信号无法合规反查公众号 ID，这里只分类、不做任何绕登录查询。
+    """
+    s = str(identifier or "").strip().strip("，。；;")
+    if not s:
+        raise ValueError("请输入公众号 ID、__biz 或微信号")
+    # 搜狗结果的内部 id / 带标签粘贴
+    for prefix in ("sogou:", "微信号：", "微信号:", "wechat_id:", "wechat:", "wx:"):
+        if s.lower().startswith(prefix.lower()):
+            s = s[len(prefix):].strip()
+            break
+    if s.startswith("http://") or s.startswith("https://"):
+        return "url", s
+    m = re.search(r"(?:__biz|biz)\s*=\s*([^&\s\"'<>]+)", s)
+    if m:
+        return "biz", urllib.parse.unquote(m.group(1))
+    if s.lower().startswith(("biz:", "__biz:")):
+        return "biz", s.split(":", 1)[1].strip()
+    m = re.fullmatch(r"MP_WXS_(\d+)", s, re.I)
+    if m:
+        return "mp_id", "MP_WXS_" + m.group(1)
+    if s.isdigit():
+        return "mp_id", "MP_WXS_" + s
+    # __biz 是数字 ID 的 base64（常见 Mz...== 形态）。仅在形态明确时按 biz 处理，
+    # 避免把普通微信号误判：带填充符，或 M 开头且能解出较长数字串。
+    if re.fullmatch(r"[A-Za-z0-9+/=_-]+", s):
+        num = _decode_biz(s)
+        if num and (s.endswith("=") or (s.startswith("M") and len(num) >= 5
+                                        and len(s) >= 12)):
+            return "biz", s
+    return "wechat", s
+
+
+def add_mp_manual(name, identifier, tier=None, wechat_id=""):
+    """手动添加公众号（免微信读书登录）。
+
+    identifier 支持 MP_WXS_数字 / 纯数字 ID / __biz / 微信号（也兼容公众号链接）。
+    - 能确定 ID：enabled=1，正常参与采集（采集本身仍需微信读书登录）。
+    - 只有微信号：无法反查 ID，以 WECHAT_<微信号>、enabled=0、wechat_id 列
+      保存为待补全，不参与采集；日后拿到文章/主页链接解析出 ID 再补全。
+    若已有同微信号的待补全记录而这次拿到真实 ID，会用真实 ID 替换待补全行。
+
+    返回 dict：{id,name,tier,wechat_id,enabled,pending,added,guidance,notice,message}。
+    """
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("请输入公众号名称")
+    kind, value = _classify_mp_identifier(identifier)
+    wechat_id = str(wechat_id or "").strip()
+    guidance = ""
+    if kind == "url":
+        # 链接里带 __biz 时 parse_mp_home_url 不联网也能解析；文章链接走公开页解析。
+        if "__biz=" in value:
+            rec = parse_mp_home_url(value)
+        else:
+            rec = extract_mp_from_url(value)
+        mp_id, enabled = rec["id"], 1
+    elif kind == "biz":
+        num = _decode_biz(value)
+        if not num:
+            raise ValueError("__biz 解析失败，请确认复制的是公众号主页链接中的 __biz 值")
+        mp_id, enabled = "MP_WXS_" + num, 1
+    elif kind == "mp_id":
+        mp_id, enabled = value, 1
+    else:
+        wechat_id = value
+        mp_id, enabled = "WECHAT_" + wechat_id, 0
+        guidance = ("提示：仅凭微信号无法反查公众号 ID，已保存为待补全（不参与采集）；"
+                    "拿到该号的文章/主页链接后粘贴解析，即可补全为可采集订阅。")
+    tier = tier or guess_tier(name)
+
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        _ensure_mps_schema(conn)
+        existing = conn.execute(
+            "SELECT id,name,tier,wechat_id,enabled FROM mps WHERE id=?", (mp_id,)).fetchone()
+        added = False
+        if existing is None:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO mps(id,name,tier,wechat_id,enabled) VALUES(?,?,?,?,?)",
+                (mp_id, name, tier, wechat_id, enabled))
+            added = cur.rowcount > 0
+            existing = conn.execute(
+                "SELECT id,name,tier,wechat_id,enabled FROM mps WHERE id=?", (mp_id,)).fetchone()
+        elif wechat_id and not existing[3]:
+            conn.execute("UPDATE mps SET wechat_id=? WHERE id=?", (wechat_id, mp_id))
+            existing = conn.execute(
+                "SELECT id,name,tier,wechat_id,enabled FROM mps WHERE id=?", (mp_id,)).fetchone()
+        if enabled:
+            # 真实 ID 补全：移除同微信号/同名的待补全行，避免列表里留重复的禁用项。
+            if wechat_id:
+                conn.execute("DELETE FROM mps WHERE id=? AND enabled=0",
+                             ("WECHAT_" + wechat_id,))
+            conn.execute(
+                "DELETE FROM mps WHERE name=? AND enabled=0 AND id LIKE 'WECHAT_%' AND id!=?",
+                (name, mp_id))
+        conn.commit()
+    finally:
+        conn.close()
+    row_id, row_name, row_tier, row_wechat, row_enabled = existing
+    pending = not row_enabled or str(row_id).startswith("WECHAT_")
+    if pending and not guidance:
+        guidance = ("提示：该公众号尚待补全公众号 ID，不参与采集；"
+                    "拿到文章/主页链接后粘贴解析即可补全。")
+    message = guidance or ("已添加公众号，可参与采集（采集需微信读书登录）。"
+                           if added else "该公众号已在订阅列表中。")
+    return {"id": row_id, "name": row_name, "tier": row_tier or tier,
+            "wechat_id": row_wechat or wechat_id, "enabled": int(row_enabled or 0),
+            "pending": bool(pending), "added": bool(added),
+            "guidance": guidance, "notice": guidance, "message": message}
 
 
 def parse_pub_dt(raw):
@@ -991,68 +1190,103 @@ def _sogou_mp_search(name):
 def search_mp_by_name(name):
     """按名称搜索公众号：本地已订阅 + 微信读书书架 + 搜狗微信（尽力而为）。
 
-    返回 (results, errors)；results 每项 {id, name, tier, source, wechat_id}。
+    返回 (results, errors) 二元组（旧签名兼容）；results 每项
+    {id, name, tier, source, wechat_id, enabled, pending}。
+    未配置 weread_cookie 时不调用书架、不报书架失败，仍查已订阅+搜狗，
+    并在 errors 首项放「提示：」开头的降级说明（见 mp_no_login_guidance）。
     """
     name = (name or "").strip()
     if not name:
         return [], []
     results = []
     seen = set()
+    seen_wechat = set()
     errors = []
 
-    def add(mid, nm, tier, source, wechat_id=""):
-        if not nm or mid in seen:
+    def add(mid, nm, tier, source, wechat_id="", enabled=1):
+        if not nm or not mid or mid in seen:
+            return
+        if wechat_id and wechat_id in seen_wechat and source == "搜狗微信":
             return
         seen.add(mid)
+        if wechat_id:
+            seen_wechat.add(wechat_id)
+        pending = (not enabled) or str(mid).startswith(("WECHAT_", "sogou:"))
         results.append({"id": mid, "name": nm, "tier": tier or guess_tier(nm),
-                        "source": source, "wechat_id": wechat_id})
+                        "source": source, "wechat_id": wechat_id or "",
+                        "enabled": 1 if enabled else 0, "pending": bool(pending)})
 
     try:
+        os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
         conn = sqlite3.connect(DB_PATH, timeout=30)
-        rows = conn.execute("SELECT id,name,tier FROM mps").fetchall()
-        conn.close()
-        for mid, nm, tier in rows:
+        try:
+            _ensure_mps_schema(conn)
+            conn.commit()
+            rows = conn.execute(
+                "SELECT id,name,tier,wechat_id,enabled FROM mps").fetchall()
+        finally:
+            conn.close()
+        for mid, nm, tier, wechat_id, enabled in rows:
             if name.lower() in (nm or "").lower() or (nm or "").lower() in name.lower():
-                add(mid, nm, tier, "已订阅")
+                add(mid, nm, tier, "已订阅" if enabled else "已订阅（待补全）",
+                    wechat_id or "", enabled)
     except Exception as e:
         errors.append("本地列表读取失败：" + str(e)[:60])
 
-    try:
-        for x in weread_shelf_mps(force=True):
-            nm = x.get("name") or ""
-            if name.lower() in nm.lower() or nm.lower() in name.lower():
-                add(x["id"], nm, "", "微信读书书架")
-    except Exception as e:
-        errors.append("书架读取失败（可能 Cookie 过期）：" + str(e)[:60])
+    if weread_cookie_configured():
+        try:
+            for x in weread_shelf_mps(force=True):
+                nm = x.get("name") or ""
+                if name.lower() in nm.lower() or nm.lower() in name.lower():
+                    add(x["id"], nm, "", "微信读书书架")
+        except Exception as e:
+            errors.append("书架读取失败（可能 Cookie 过期）：" + str(e)[:60])
+    else:
+        errors.insert(0, mp_no_login_guidance())
 
     try:
         for x in _sogou_mp_search(name):
-            add("sogou:" + (x.get("wechat_id") or x["name"]), x["name"], "", "搜狗微信", x.get("wechat_id", ""))
+            add("sogou:" + (x.get("wechat_id") or x["name"]), x["name"], "",
+                "搜狗微信", x.get("wechat_id", ""), enabled=0)
     except Exception as e:
         errors.append("搜狗微信暂不可用（反爬限制）：" + str(e)[:50])
     return results, errors
 
 
+def search_mp_by_name_detailed(name):
+    """search_mp_by_name 的结构化版本：{results, errors, guidance, notice,
+    weread_configured}。guidance 为「提示：」开头的降级说明（已登录时为空）。"""
+    results, errors = search_mp_by_name(name)
+    guidance = next((e for e in errors if e.startswith("提示：")), "")
+    return {"results": results, "errors": errors, "guidance": guidance,
+            "notice": guidance, "weread_configured": weread_cookie_configured()}
+
+
 def parse_mp_home_url(url):
-    """解析公众号主页 / 历史文章链接，得到公众号 ID 与名称。
+    """解析公众号主页 / 历史文章链接，得到公众号 ID 与名称（免微信读书登录）。
 
     公众号主页形如 https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz=xxx
-    从页面里的 var biz 取 __biz 原始值，base64 解码即公众号数字 ID。
+    __biz base64 解码即公众号数字 ID。未配置 weread_cookie 时不调用微信读书
+    cover 接口：名称优先取公开页面，取不到降级为「公众号_<数字ID>」，
+    并在 guidance/notice 中说明。已登录时才用 cover 补名。
     """
     url = (url or "").strip()
     if not url.startswith("http"):
         raise ValueError("请输入以 http 开头的公众号主页或文章链接")
     biz = ""
+    name = ""
     qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
     if qs.get("__biz"):
         biz = qs["__biz"][0]
     if not biz:
         try:
             _, raw = http_get(url, headers={"User-Agent": UA}, timeout=18)
-            html = raw.decode("utf-8", errors="ignore")
-            m = re.search(r'var\s+biz\s*=\s*["\']([^"\']+)["\']', html)
+            page_html = raw.decode("utf-8", errors="ignore")
+            m = re.search(r'var\s+biz\s*=\s*["\']([^"\']+)["\']', page_html) \
+                or re.search(r'__biz=([^&"\'<>\s]+)', page_html)
             if m:
-                biz = m.group(1)
+                biz = urllib.parse.unquote(m.group(1))
+            name = _mp_name_from_html(page_html)
         except Exception:
             pass
     if not biz:
@@ -1061,14 +1295,15 @@ def parse_mp_home_url(url):
     if not num:
         raise ValueError("__biz 解析失败，可能不是公众号主页链接")
     mp_id = "MP_WXS_" + num
-    name = ""
-    try:
-        _, raw = http_get("https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id}),
-                          weread_headers(), timeout=12)
-        name = (json.loads(raw.decode("utf-8", "ignore")) or {}).get("name") or ""
-    except Exception:
-        name = ""
+    if not name:
+        name = _weread_cover_name(mp_id)  # 未登录时内部直接降级、不发请求
+    guidance = ""
+    if not name and not weread_cookie_configured():
+        guidance = ("提示：未登录微信读书，已解析出公众号 ID，名称暂用「公众号_"
+                    + num + "」占位，可在添加时改名；不影响保存订阅。")
     return {"id": mp_id, "name": name or ("公众号_" + num), "biz": biz,
+            "wechat_id": "", "enabled": 1, "pending": False,
+            "guidance": guidance, "notice": guidance,
             "home": f"https://mp.weixin.qq.com/mp/profile_ext?action=home&__biz={biz}"}
 
 
@@ -1365,18 +1600,25 @@ def run_cycle(analyze_limit=None):
         mps = [dict(zip(["id", "name", "tier"], r)) for r in
                conn.execute("SELECT id,name,tier FROM mps WHERE enabled=1")]
         conn.close()
+        # enabled=0 的待补全（仅微信号）不在 mps 里，天然不参与采集。
         log("采集公众号", f"共 {len(mps)} 个订阅号")
         mp_items = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
-            for res in ex.map(collect_mp, mps):
-                if res.get("ok"):
-                    mp_items.append(res["article"])
-                    log("公众号已抓取", f"{res['name']} · {res['article']['title'][:40]}")
-                else:
-                    log("公众号采集失败", f"{res['name']}: {res.get('err','')[:100]}")
+        mp_skipped_no_login = bool(mps) and not weread_cookie_configured()
+        if mp_skipped_no_login:
+            # 未登录不逐个调用微信读书 cover 刷失败；订阅保留，登录后自动恢复采集。
+            log("公众号采集已跳过", "未配置微信读书登录；已订阅保留，扫码登录后恢复采集")
+        elif mps:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                for res in ex.map(collect_mp, mps):
+                    if res.get("ok"):
+                        mp_items.append(res["article"])
+                        log("公众号已抓取", f"{res['name']} · {res['article']['title'][:40]}")
+                    else:
+                        log("公众号采集失败", f"{res['name']}: {res.get('err','')[:100]}")
         n_mp = insert_articles(mp_items)
-        _record_health("mp", bool(mp_items) or not mps,
-                       error="" if mp_items or not mps else "公众号均未抓取到")
+        if not mp_skipped_no_login:
+            _record_health("mp", bool(mp_items) or not mps,
+                           error="" if mp_items or not mps else "公众号均未抓取到")
 
         sources = merged_rss_sources()
         log("采集 AI 资讯 RSS", f"共 {len(sources)} 个信息源")
@@ -1645,15 +1887,70 @@ def make_daily_report_html(date_str=None):
     return html_path
 
 
-def make_weekly_report_html(md_text, date_str=None):
-    """趋势周报 HTML（与日报统一走 report_html 样式），返回路径。"""
+def _weekly_md_text(md_text=None, date_str=None):
+    """周报 Markdown 文本：传入则用传入的；None 时按近 7 天数据自动生成。"""
+    if md_text is not None:
+        return str(md_text)
     date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    if _search_trends is not None:
+        try:
+            text = _search_trends.weekly_report_text(DB_PATH, days=7)
+            if text and str(text).strip():
+                return str(text)
+        except Exception as e:
+            log("周报数据生成失败，使用占位文本", str(e)[:100])
+    return (f"# AI 热点趋势周报 · {date_str}\n\n"
+            "暂无足够数据生成趋势周报；完成几次采集后重试。\n")
+
+
+def make_weekly_report_html(md_text=None, date_str=None, template=None):
+    """趋势周报 HTML（与日报统一走 report_html 样式），返回 HTML 路径。
+
+    兼容旧调用 make_weekly_report_html(md_text[, date_str])；
+    md_text=None 时自动按近 7 天数据生成周报文本。
+    """
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    md_text = _weekly_md_text(md_text, date_str)
+    os.makedirs(REPORT_DIR, exist_ok=True)
     path = os.path.join(REPORT_DIR, f"weekly-{date_str}.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(_report_html.render_weekly_html(
             md_text, date_str,
-            template=get_cfg().get("report_template", "magazine")))
+            template=template or get_cfg().get("report_template", "magazine")))
     return path
+
+
+def export_weekly_markdown(md_text=None, date_str=None):
+    """可选导出周报 Markdown，返回 .md 路径。默认周报只生成 HTML，不写 md。"""
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    md_text = _weekly_md_text(md_text, date_str)
+    os.makedirs(REPORT_DIR, exist_ok=True)
+    path = os.path.join(REPORT_DIR, f"weekly-{date_str}.md")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(md_text if md_text.endswith("\n") else md_text + "\n")
+    return path
+
+
+def make_weekly_report(md_text=None, date_str=None, export_markdown=False,
+                       template=None, **kwargs):
+    """生成趋势周报（统一 HTML），返回 HTML 路径。
+
+    - md_text=None：自动按近 7 天数据生成；传入文本则直接渲染。
+    - 默认只生成 HTML；export_markdown=True（别名 export_md/write_markdown）
+      时同时把同一份文本导出为 weekly-<date>.md，返回值仍是 HTML 路径，
+      md 路径可用 export_weekly_markdown 的命名规则取得。
+    """
+    if kwargs.pop("export_md", False) or kwargs.pop("write_markdown", False) \
+            or kwargs.pop("include_markdown", False):
+        export_markdown = True
+    if kwargs:
+        raise TypeError("make_weekly_report 未知参数：" + ", ".join(sorted(kwargs)))
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    md_text = _weekly_md_text(md_text, date_str)
+    html_path = make_weekly_report_html(md_text, date_str, template=template)
+    if export_markdown:
+        export_weekly_markdown(md_text, date_str)
+    return html_path
 
 
 def make_todo_summary_html(date_str=None):
@@ -1674,68 +1971,214 @@ def make_todo_summary_html(date_str=None):
     return path
 
 
-def push_daily_report_remote(date_str=None, count=0):
-    """将当日日报推送到手机微信（Server酱 Turbo / PushPlus / 企业微信机器人）。
+# ---------------- 微信推送（Server酱 / PushPlus / 企业微信） ----------------
+def extract_report_links(md_text, limit=10):
+    """从日报 Markdown 提取前 limit 条原文链接 [{title,url,summary}]。
 
-    返回 (ok: bool, message: str)。未配置渠道时返回 (True, "未开启远程推送")。
+    只取 Markdown 链接（跳过图片/锚点），按 URL 去重；链接下一行的
+    缩进/普通文本作为精选摘要（日报 TOP10 的简述行即此形态）。
     """
-    cfg = get_cfg()
-    channel = (cfg.get("push_wechat_channel") or "").strip()
-    key = (cfg.get("push_wechat_key") or "").strip()
-    if not channel or not key:
-        return True, "未开启手机远程推送（仅桌面提醒）"
-    date_str = date_str or now_cst().strftime("%Y-%m-%d")
-    title = f"AI 热点日报 {date_str}（{count} 条精选）"
-    md_path = os.path.join(REPORT_DIR, f"{date_str}.md")
-    if os.path.exists(md_path):
-        md_text = open(md_path, encoding="utf-8").read()
+    lines = str(md_text or "").splitlines()
+    out, seen = [], set()
+    for i, line in enumerate(lines):
+        for m in re.finditer(r"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)", line):
+            title = strip_tags(m.group(1)).strip() or "原文"
+            url = m.group(2).strip()
+            if url in seen:
+                continue
+            seen.add(url)
+            summary = ""
+            for nxt in lines[i + 1:i + 3]:
+                s = nxt.strip()
+                if not s:
+                    continue
+                if s.startswith(("#", "-", "|", ">")) or re.search(r"\]\(https?://", s) \
+                        or re.match(r"^\d+[.、]\s*\[", s):
+                    break
+                summary = strip_tags(s).strip("` ")
+                break
+            out.append({"title": title, "url": url, "summary": summary[:120]})
+            if len(out) >= max(1, int(limit or 10)):
+                return out
+    return out
+
+
+def build_wechat_push_content(title, md_text=None, count=0, date_str=None, limit=10):
+    """构造微信推送正文：标题 + 精选摘要 + 原文链接（前 10 条），不发全文。
+
+    纯函数、无凭据、可直接单测。无链接时退化为正文前段摘要。
+    """
+    links = extract_report_links(md_text, limit=limit)
+    head = f"**{title}**"
+    if count:
+        head += f"\n精选 {count} 条，先看前 {min(len(links), limit) or limit} 条："
+    lines = [head, ""]
+    if links:
+        for i, it in enumerate(links, 1):
+            lines.append(f"{i}. [{it['title']}]({it['url']})")
+            if it.get("summary"):
+                lines.append(f"   {it['summary']}")
+        lines += ["", "完整日报请在电脑端打开 HTML 版查看。"]
     else:
-        md_text = "今日暂无精选内容。"
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        body = re.sub(r"^#.*$", "", str(md_text or ""), flags=re.M).strip()
+        lines.append(body[:600] if body else "今日暂无精选内容，完整日报请在电脑端查看。")
+    return "\n".join(lines).strip()
+
+
+def build_wechat_payload(channel, key, title, content):
+    """构造某渠道的请求 {url, data(bytes), headers, payload}；纯函数可测。
+
+    key 由调用方从配置传入，本函数不保存、不打印凭据；未知渠道抛 ValueError。
+    """
+    channel = str(channel or "").strip()
+    key = str(key or "").strip()
+    if channel == "serverchan":
+        text = content
+        if len(text) > 28000:
+            text = text[:28000] + "\n\n（内容过长已截断，完整版请查看电脑端日报）"
+        payload = {"title": str(title)[:32], "desp": text}
+        return {"url": f"https://sctapi.ftqq.com/{key}.send",
+                "data": urllib.parse.urlencode(payload).encode("utf-8"),
+                "headers": {"User-Agent": UA}, "payload": payload}
+    if channel == "pushplus":
+        payload = {"token": key, "title": str(title), "content": content,
+                   "template": "markdown"}
+        return {"url": "https://www.pushplus.plus/send",
+                "data": json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                "headers": {"User-Agent": UA, "Content-Type": "application/json"},
+                "payload": payload}
+    if channel == "wecom":
+        text = content
+        while len(text.encode("utf-8")) > 3900 and text:
+            text = text[:int(len(text) * 0.85)]
+        if text != content:
+            text += "\n（仅展示前部分条目，完整版请查看电脑端日报）"
+        payload = {"msgtype": "markdown", "markdown": {"content": text}}
+        url = key if key.startswith("http") else \
+            f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
+        return {"url": url,
+                "data": json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                "headers": {"User-Agent": UA, "Content-Type": "application/json"},
+                "payload": payload}
+    raise ValueError(f"未知的推送渠道：{channel or '（空）'}")
+
+
+# 别名：语义同 build_wechat_payload。
+build_wechat_push_payload = build_wechat_payload
+
+_WECHAT_CHANNEL_LABELS = {"serverchan": "Server酱", "pushplus": "PushPlus",
+                          "wecom": "企业微信"}
+
+
+def _sanitize_push_error(text, key):
+    s = str(text or "")
+    if key:
+        s = s.replace(str(key), "***")
+    return s[:150]
+
+
+def _send_wechat(channel, key, title, content, opener=None):
+    """实际发送一渠道消息，返回 (ok, message)。opener 可注入以便 mock 测试：
+    需有 open(req, timeout=...)，或本身可调用 (req, timeout=...)。"""
+    label = _WECHAT_CHANNEL_LABELS.get(channel, channel or "微信")
     try:
-        if channel == "serverchan":
-            if len(md_text) > 28000:
-                md_text = md_text[:28000] + "\n\n（内容过长已截断，完整版请查看电脑端日报）"
-            data = urllib.parse.urlencode({"title": title[:32], "desp": md_text}).encode("utf-8")
-            url = f"https://sctapi.ftqq.com/{key}.send"
-            req = urllib.request.Request(url, data=data, headers={"User-Agent": UA})
-            with opener.open(req, timeout=20) as r:
-                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
-            code = (j.get("data") or {}).get("errno", j.get("errno", j.get("code", -1)))
-            if code in (0, "0") or j.get("code") == 0:
-                return True, "Server酱推送成功，请查看微信「服务通知」"
-            return False, f"Server酱返回异常：{str(j)[:120]}"
-        elif channel == "pushplus":
-            payload = {"token": key, "title": title, "content": md_text, "template": "markdown"}
-            req = urllib.request.Request(
-                "https://www.pushplus.plus/send",
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"User-Agent": UA, "Content-Type": "application/json"})
-            with opener.open(req, timeout=20) as r:
-                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
-            if j.get("code") == 200:
-                return True, "PushPlus 推送成功，请查看微信公众号消息"
-            return False, f"PushPlus 返回异常：{str(j)[:120]}"
-        elif channel == "wecom":
-            content = f"**{title}**\n" + md_text
-            # 企业微信 markdown 消息上限约 4096 字节
-            while len(content.encode("utf-8")) > 3900 and content:
-                content = content[:int(len(content) * 0.85)]
-            if len(md_text) * 2 + len(title) > 3900:
-                content += "\n（仅展示前部分条目，完整版请查看电脑端日报）"
-            payload = {"msgtype": "markdown", "markdown": {"content": content}}
-            url = key if key.startswith("http") else f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
-            req = urllib.request.Request(
-                url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={"User-Agent": UA, "Content-Type": "application/json"})
-            with opener.open(req, timeout=20) as r:
-                j = json.loads(r.read().decode("utf-8", "ignore") or "{}")
-            if j.get("errcode") == 0:
-                return True, "企业微信群机器人推送成功"
-            return False, f"企业微信返回异常：{str(j)[:120]}"
-        return False, f"未知的推送渠道：{channel}"
+        req_spec = build_wechat_payload(channel, key, title, content)
+    except ValueError as e:
+        return False, str(e)
+    req = urllib.request.Request(req_spec["url"], data=req_spec["data"],
+                                 headers=req_spec["headers"])
+    opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        if hasattr(opener, "open"):
+            resp = opener.open(req, timeout=20)
+        else:
+            resp = opener(req, timeout=20)
+        if hasattr(resp, "__enter__"):
+            with resp as r:
+                raw = r.read()
+        else:
+            raw = resp.read()
+        j = json.loads((raw or b"{}").decode("utf-8", "ignore") or "{}")
     except Exception as e:
-        return False, f"远程推送失败：{str(e)[:150]}"
+        return False, f"{label}推送失败：{_sanitize_push_error(e, key)}"
+    if channel == "serverchan":
+        code = (j.get("data") or {}).get("errno", j.get("errno", j.get("code", -1)))
+        if code in (0, "0") or j.get("code") == 0:
+            return True, "Server酱推送成功，请查看微信「服务通知」"
+    elif channel == "pushplus":
+        if j.get("code") == 200:
+            return True, "PushPlus 推送成功，请查看微信公众号消息"
+    elif channel == "wecom":
+        if j.get("errcode") == 0:
+            return True, "企业微信群机器人推送成功"
+    return False, f"{label}返回异常：{_sanitize_push_error(j, key)[:120]}"
+
+
+def _wechat_push_cfg(cfg=None):
+    base = dict(DEFAULT_CFG)
+    base.update(get_cfg() if cfg is None else cfg)
+    return base
+
+
+def push_daily_report_remote(date_str=None, count=0, opener=None, cfg=None,
+                             md_text=None, force=False):
+    """将当日日报精选推送到手机微信（Server酱 Turbo / PushPlus / 企业微信）。
+
+    返回 (ok, message)。旧签名 (date_str, count) 兼容；opener/cfg/md_text
+    为可注入参数（测试 mock 用，不联网）。开关语义：
+    - push_wechat_enabled=False：总开关关闭，不推（返回 ok=True 的跳过说明）；
+    - push_on_report_generated=False：报告生成后不自动推，同样跳过；
+    - 渠道为空：未配置，不推；渠道已选但凭据为空：明确失败。
+    force=True 时忽略两个开关（手动强制推送）。正文为标题+精选摘要+
+    前 10 条原文链接，不再发送日报全文。凭据只读配置，不硬编码、不回显。
+    """
+    cfg = _wechat_push_cfg(cfg)
+    if not force and not cfg.get("push_wechat_enabled", True):
+        return True, "微信推送总开关已关闭（push_wechat_enabled=False），未推送"
+    if not force and not cfg.get("push_on_report_generated", True):
+        return True, "报告生成后自动微信推送已关闭（push_on_report_generated=False），未推送"
+    channel = str(cfg.get("push_wechat_channel") or "").strip()
+    key = str(cfg.get("push_wechat_key") or "").strip()
+    if not channel:
+        return True, "未开启手机远程推送（未选择推送渠道，仅桌面提醒）"
+    if not key:
+        label = _WECHAT_CHANNEL_LABELS.get(channel, channel)
+        return False, f"{label}推送失败：已选择渠道但未填写 Key/Token/Webhook，请在设置中补全"
+    date_str = date_str or now_cst().strftime("%Y-%m-%d")
+    title = f"AI 热点日报 {date_str}（{count} 条精选）" if count else f"AI 热点日报 {date_str}"
+    if md_text is None:
+        md_path = os.path.join(REPORT_DIR, f"{date_str}.md")
+        if os.path.exists(md_path):
+            with open(md_path, encoding="utf-8") as f:
+                md_text = f.read()
+        else:
+            md_text = "今日暂无精选内容。"
+    content = build_wechat_push_content(title, md_text, count=count, date_str=date_str)
+    return _send_wechat(channel, key, title, content, opener=opener)
+
+
+def send_wechat_test(opener=None, cfg=None, message=None, force=False):
+    """发送一条微信推送测试消息，返回 (ok, message)。
+
+    忽略 push_on_report_generated（手动测试不该被自动推送开关挡住），
+    但尊重总开关 push_wechat_enabled（force=True 可越过）；渠道/凭据
+    未配置时明确失败，方便设置页直接提示。opener 可注入 mock。
+    """
+    cfg = _wechat_push_cfg(cfg)
+    if not force and not cfg.get("push_wechat_enabled", True):
+        return False, "微信推送总开关已关闭（push_wechat_enabled=False），请先开启再测试"
+    channel = str(cfg.get("push_wechat_channel") or "").strip()
+    key = str(cfg.get("push_wechat_key") or "").strip()
+    if not channel:
+        return False, "尚未选择微信推送渠道（Server酱/PushPlus/企业微信），无法测试"
+    if not key:
+        label = _WECHAT_CHANNEL_LABELS.get(channel, channel)
+        return False, f"{label}测试失败：未填写 Key/Token/Webhook"
+    title = "AI 热点助手 · 微信推送测试"
+    content = build_wechat_push_content(
+        title, message or "这是一条测试消息：微信推送通道配置正常，日报生成后会把精选摘要与原文链接推到这里。")
+    ok, msg = _send_wechat(channel, key, title, content, opener=opener)
+    return ok, ("测试" + msg if ok else msg)
 
 
 def _decode_biz(biz_str):
@@ -1778,27 +2221,23 @@ def extract_mp_from_url(raw_input):
             biz_num = _decode_biz(m.group(1))
 
     if html:
-        nm = re.search(r'id=["\']js_name["\'][^>]*>(.*?)</(?:span|div|h[1-6]|p)>', html, re.S)
-        if nm:
-            name = strip_tags(nm.group(1))
-        if not name:
-            nm2 = re.search(r'var\s+nickname\s*=\s*["\']([^"\']+)["\']', html)
-            if nm2:
-                name = html_mod.unescape(nm2.group(1)).strip()
+        name = _mp_name_from_html(html)
 
     if not biz_num:
         raise ValueError("未能从链接中解析出公众号 __biz 标识，请确认是文章详情页链接")
 
     mp_id = "MP_WXS_" + biz_num
     if not name:
-        # 兜底用 cover 接口拿公众号名（需要本地有 Cookie）
-        try:
-            _, raw = http_get("https://weread.qq.com/api/mp/cover?" + urllib.parse.urlencode({"bookId": mp_id}),
-                              weread_headers(), timeout=12)
-            name = (json.loads(raw.decode("utf-8", "ignore")) or {}).get("name") or ""
-        except Exception:
-            pass
-    return {"id": mp_id, "name": name or ("公众号_" + biz_num), "tier": guess_tier(name)}
+        # 兜底用 cover 接口拿公众号名；未配置 Cookie 时内部直接降级、不发请求。
+        name = _weread_cover_name(mp_id)
+    guidance = ""
+    if not name and not weread_cookie_configured():
+        guidance = ("提示：未登录微信读书，已解析出公众号 ID，名称暂用「公众号_"
+                    + biz_num + "」占位，可在添加时改名；不影响保存订阅。")
+    final_name = name or ("公众号_" + biz_num)
+    return {"id": mp_id, "name": final_name, "tier": guess_tier(final_name),
+            "wechat_id": "", "enabled": 1, "pending": False,
+            "guidance": guidance, "notice": guidance}
 
 
 def mp_biz_from_url(url):

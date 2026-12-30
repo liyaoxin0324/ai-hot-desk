@@ -36,7 +36,7 @@ class FestivalV162Test(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(root, "desktop_app.py"), encoding="utf-8") as f:
             src = f.read()
-        self.assertIn('APP_VERSION = "1.6.2"', src)
+        self.assertIn('APP_VERSION = "1.6.4"', src)
         self.assertIn("_circle_photo", src)          # 圆形羽化裁切
         self.assertIn("GaussianBlur", src)           # 羽化边缘
         self.assertIn("draw_close", src)             # 大号圆形关闭钮
