@@ -1,0 +1,23 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'com.liyaoxin.aihotdesk'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.liyaoxin.aihotdesk'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0-mvp'
+    }
+    buildTypes {
+        release { minifyEnabled false }
+        debug { minifyEnabled false }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+// 零第三方依赖：原生壳 + WebView，APK 体积小、CI 构建快、维护成本最低。
+dependencies {}

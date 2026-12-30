@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AI热点助手</title>
+<style>
+:root{--bg:#E9F4EA;--card:#F8FCF8;--border:#C4DEC8;--fg:#17351F;--muted:#47634E;--accent:#2E7D32;--soft:#DCEFDE;--red:#C62828;--gold:#B7791F}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--fg);padding-bottom:76px}
+header{position:sticky;top:0;z-index:20;background:var(--bg);padding:14px 16px 8px;border-bottom:1px solid var(--border)}
+.hrow{display:flex;align-items:center;gap:10px}
+.logo{width:38px;height:38px;border-radius:10px}
+h1{font-size:20px;margin:0}
+.sub{color:var(--muted);font-size:12px;margin-top:2px}
+.iconbtn{margin-left:auto;background:var(--card);border:1px solid var(--border);color:var(--fg);border-radius:999px;padding:8px 12px;font-size:14px}
+.iconbtn+.iconbtn{margin-left:8px}
+.searchrow{display:flex;gap:8px;margin-top:10px}
+.searchrow input{flex:1;border:1px solid var(--border);border-radius:999px;padding:10px 14px;background:var(--card);color:var(--fg);font-size:15px;outline:none}
+.btn{background:var(--accent);color:#fff;border:0;border-radius:999px;padding:10px 16px;font-size:14px;font-weight:600}
+.btn.ghost{background:var(--card);color:var(--fg);border:1px solid var(--border);font-weight:500}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.chip{background:var(--soft);color:var(--fg);border:0;border-radius:999px;padding:4px 10px;font-size:12px}
+.tabs{display:flex;gap:6px;overflow-x:auto;padding:10px 16px 4px;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{flex:0 0 auto;border:1px solid var(--border);background:var(--card);color:var(--fg);border-radius:999px;padding:7px 14px;font-size:14px}
+.tab.on{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700}
+.toolbar{display:flex;align-items:center;gap:8px;padding:8px 16px;color:var(--muted);font-size:13px}
+.toolbar .sp{flex:1}
+main{padding:4px 16px 16px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:14px;margin:10px 0;box-shadow:0 1px 4px rgba(0,0,0,.05)}
+.card .cover{width:100%;height:150px;object-fit:cover;border-radius:12px;margin-bottom:10px;background:var(--soft)}
+.meta{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:12px;flex-wrap:wrap}
+.badge{background:var(--soft);border-radius:6px;padding:2px 7px;font-weight:600;color:var(--accent)}
+.score{background:#FFF3D6;color:var(--gold);border-radius:6px;padding:2px 7px;font-weight:800}
+.title{font-size:16px;font-weight:700;line-height:1.45;margin:7px 0 5px}
+.desc{color:var(--muted);font-size:13px;line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.actions{display:flex;gap:8px;margin-top:10px}
+.actions button{flex:1;border:1px solid var(--border);background:var(--bg);color:var(--fg);border-radius:10px;padding:8px 4px;font-size:13px}
+.actions button.on{background:var(--soft);color:var(--accent);font-weight:700;border-color:var(--accent)}
+.listrow{display:flex;gap:10px;align-items:flex-start}
+.listrow .grow{flex:1;min-width:0}
+.empty{text-align:center;color:var(--muted);padding:48px 20px;line-height:1.8}
+.more{width:100%;margin:8px 0 20px}
+nav.bottom{position:fixed;left:0;right:0;bottom:0;z-index:30;display:flex;background:var(--card);border-top:1px solid var(--border);padding-bottom:env(safe-area-inset-bottom)}
+nav.bottom button{flex:1;background:none;border:0;color:var(--muted);padding:9px 0 7px;font-size:12px}
+nav.bottom button b{display:block;font-size:20px;line-height:1.1}
+nav.bottom button.on{color:var(--accent);font-weight:700}
+.page{display:none}.page.on{display:block}
+.seg{display:flex;background:var(--soft);border-radius:999px;padding:3px;margin:12px 16px 4px}
+.seg button{flex:1;border:0;background:none;color:var(--fg);border-radius:999px;padding:8px;font-size:14px}
+.seg button.on{background:var(--card);font-weight:700;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.todo{display:flex;gap:10px;align-items:center}
+.todo input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent)}
+.todo .done{text-decoration:line-through;color:var(--muted)}
+.pri{font-size:11px;border-radius:6px;padding:2px 6px;background:var(--soft)}
+.pri.hi{background:#FDE3E3;color:var(--red);font-weight:700}
+.overdue{color:var(--red);font-weight:700}
+form.add{display:grid;gap:8px}
+form.add input,form.add select{border:1px solid var(--border);border-radius:10px;padding:10px;background:var(--bg);color:var(--fg);font-size:15px;width:100%}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px;text-align:center}
+.cal .dow{color:var(--muted);font-size:12px;padding:4px 0}
+.cal .day{border-radius:10px;padding:7px 0 5px;font-size:14px;position:relative;min-height:44px}
+.cal .day small{display:block;font-size:10px;color:var(--accent);white-space:nowrap;overflow:hidden}
+.cal .day.today{background:var(--soft);font-weight:800}
+.cal .day.sel{outline:2px solid var(--accent)}
+.cal .day.off{background:#FDECEC}
+.cal .day.dim{opacity:.35}
+.report{border-radius:18px;overflow:hidden;border:1px solid var(--border);margin:12px 0;background:#fff;color:#17351F}
+.report .hero{padding:22px 18px;color:#fff;background:linear-gradient(135deg,#14532D,#2E7D32 55%,#66BB6A)}
+.report.weekly .hero{background:linear-gradient(135deg,#4A148C,#8E24AA 55%,#EC407A)}
+.report .hero h2{margin:0 0 6px;font-size:23px}
+.report .hero p{margin:0;opacity:.92;font-size:13px}
+.report .item{padding:13px 18px;border-top:1px solid #E6EFE7}
+.report.weekly .item{border-top-color:#F3E5F5}
+.report .item a{color:#14532D;text-decoration:none;font-weight:700;line-height:1.5}
+.report.weekly .item a{color:#6A1B9A}
+.report .item p{color:#52665A;font-size:13px;line-height:1.6;margin:5px 0}
+.modal{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center}
+.modal.on{display:flex}
+.sheet{background:var(--card);color:var(--fg);width:100%;max-height:88vh;overflow:auto;border-radius:22px 22px 0 0;padding:20px 18px 28px}
+.sheet h3{margin:0 36px 8px 0;font-size:18px;line-height:1.5}
+.closeX{position:absolute;top:12px;right:12px;width:42px;height:42px;border-radius:50%;border:0;background:#D92D20;color:#fff;font-size:22px;font-weight:800;box-shadow:0 2px 10px rgba(0,0,0,.35);z-index:2}
+.fest{position:relative;overflow:hidden;border-radius:26px;padding:26px 22px;min-height:340px;background:linear-gradient(150deg,var(--bg),var(--soft) 60%,var(--card));border:1px solid var(--border)}
+.fest .subject{position:absolute;right:-46px;top:-46px;width:230px;height:230px;border-radius:50%;object-fit:cover;box-shadow:0 18px 44px rgba(0,0,0,.28);-webkit-mask-image:radial-gradient(circle,#000 62%,transparent 72%);mask-image:radial-gradient(circle,#000 62%,transparent 72%)}
+.fest .glyph{position:absolute;right:6px;top:6px;font-size:110px;filter:drop-shadow(0 14px 22px rgba(0,0,0,.3))}
+.fest h2{font-size:46px;margin:120px 0 6px;letter-spacing:2px}
+.fest .line{width:56px;height:5px;border-radius:3px;background:var(--accent);margin:10px 0}
+.fest p{color:var(--muted);line-height:1.7;margin:4px 0}
+.fest .attr{font-size:11px;opacity:.75}
+.themeGrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:10px 0}
+.themeGrid button{border:2px solid var(--border);border-radius:14px;padding:10px 4px;background:var(--card);color:var(--fg);font-size:13px}
+.themeGrid button.on{border-color:var(--accent);font-weight:800}
+.sw{height:26px;border-radius:8px;margin-bottom:6px;border:1px solid rgba(0,0,0,.08)}
+label.f{display:block;margin:14px 0 6px;font-size:13px;color:var(--muted)}
+input.f,select.f{width:100%;border:1px solid var(--border);border-radius:10px;padding:11px;background:var(--bg);color:var(--fg);font-size:15px}
+.note{color:var(--muted);font-size:13px;line-height:1.7}
+.toast{position:fixed;left:50%;bottom:92px;transform:translateX(-50%);background:rgba(0,0,0,.82);color:#fff;border-radius:999px;padding:9px 16px;font-size:14px;z-index:60;display:none;max-width:88vw;text-align:center}
+.particles span{position:absolute;animation:fall 5s linear infinite;opacity:.85;pointer-events:none}
+@keyframes fall{from{transform:translateY(-30px) rotate(0)}to{transform:translateY(380px) rotate(300deg)}}
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <img class="logo" src="icon.png" alt="">
+    <div><h1>AI热点助手</h1><div class="sub" id="status">资讯 · 公众号 · 热搜 · 视频热点</div></div>
+    <button class="iconbtn" id="btnRefresh">↻ 采集</button>
+    <button class="iconbtn" id="btnTheme">🎨</button>
+  </div>
+  <div class="searchrow">
+    <input id="search" type="search" placeholder="搜索全部历史热点…" enterkeyhint="search">
+    <button class="btn" id="btnSearch">搜索</button>
+  </div>
+  <div class="chips" id="historyChips"></div>
+</header>
+
+<section class="page on" id="page-home">
+  <div class="tabs" id="tabs"></div>
+  <div class="toolbar">
+    <span id="countInfo"></span><span class="sp"></span>
+    <button class="btn ghost" id="btnView">卡片视图</button>
+    <button class="btn ghost" id="btnReadAll">✓ 一键已读</button>
+  </div>
+  <main id="list"></main>
+  <div style="padding:0 16px"><button class="btn ghost more" id="btnMore">加载更多（每页 10 条）</button></div>
+</section>
+
+<section class="page" id="page-report">
+  <div class="seg" id="reportSeg">
+    <button data-r="daily" class="on">今日日报</button>
+    <button data-r="weekly">趋势周报</button>
+  </div>
+  <main>
+    <div id="reportBox"></div>
+    <button class="btn" style="width:100%" id="btnShareReport">分享报告文本</button>
+    <p class="note">日报/周报统一 HTML 版式，与桌面版同规范；周报用紫粉 WEEKLY 版式与日报区分，数据不足一周时自动补近 7 天社会热点。</p>
+  </main>
+</section>
+
+<section class="page" id="page-planner">
+  <div class="seg" id="todoSeg">
+    <button data-t="day" class="on">每日待办</button>
+    <button data-t="week">本周待办</button>
+    <button data-t="month">本月待办</button>
+  </div>
+  <main>
+    <div id="todoList"></div>
+    <div class="card">
+      <b>添加待办 / 日程</b>
+      <form class="add" id="todoForm" style="margin-top:10px">
+        <input name="title" placeholder="要做什么？" required>
+        <input name="due" type="date" required>
+        <select name="priority"><option>普通</option><option>高</option><option>低</option></select>
+        <button class="btn">添加</button>
+      </form>
+    </div>
+    <div class="card">
+      <div class="hrow"><button class="iconbtn" id="calPrev">‹</button>
+        <b id="calTitle" style="margin:0 auto"></b>
+        <button class="iconbtn" id="calNext" style="margin-left:0">›</button></div>
+      <div class="cal" id="calGrid" style="margin-top:10px"></div>
+      <div id="calDetail" class="note" style="margin-top:10px"></div>
+      <button class="btn ghost" style="width:100%;margin-top:8px" id="btnFestPreview">🎉 节日卡片预览</button>
+    </div>
+  </main>
+</section>
+
+<section class="page" id="page-settings">
+  <main>
+    <div class="card"><b>背景主题</b><div class="themeGrid" id="themeGrid"></div>
+      <p class="note">即时切换，与桌面版 7 套主题一致。</p></div>
+    <div class="card"><b>采集设置</b>
+      <label class="f">RSS 源数量（桌面版共 124 个，手机默认抓前 N 个省流量）</label>
+      <select class="f" id="srcLimit"><option>12</option><option selected>36</option><option>72</option><option>124</option></select>
+      <label class="f">API Key（可选，用于后续 LLM 摘要；KeyStore 加密存储）</label>
+      <input class="f" id="apiKey" type="password" placeholder="sk-…" autocomplete="off">
+      <label class="f">模型接口地址（OpenAI 兼容）</label>
+      <input class="f" id="apiBase" placeholder="https://api.deepseek.com/v1">
+      <button class="btn" style="width:100%;margin-top:14px" id="btnSaveCfg">保存设置</button>
+      <p class="note" id="cfgNote"></p></div>
+    <div class="card"><b>公众号（手机版降级说明）</b>
+      <p class="note">微信读书扫码同步、公众号书架是桌面专属功能，手机版不做。可以在下方粘贴公众号文章链接，存入「公众号」视图阅读；完整添加/采集请用桌面版。</p>
+      <input class="f" id="mpLink" placeholder="粘贴 mp.weixin.qq.com 文章链接">
+      <button class="btn ghost" style="width:100%;margin-top:10px" id="btnMpAdd">存入公众号视图</button></div>
+    <div class="card"><b>数据</b>
+      <p class="note" id="dataInfo"></p>
+      <button class="btn ghost" style="width:100%" id="btnClearRead">清空已读记录</button></div>
+    <p class="note" style="padding:0 4px">AI热点助手安卓版 v0.1.0-mvp · 与桌面版同仓库 android/ 目录</p>
+  </main>
+</section>
+
+<nav class="bottom" id="bottomNav">
+  <button data-p="home" class="on"><b>🔥</b>热点</button>
+  <button data-p="report"><b>📰</b>日报周报</button>
+  <button data-p="planner"><b>📅</b>待办日历</button>
+  <button data-p="settings"><b>⚙️</b>设置</button>
+</nav>
+
+<div class="modal" id="modal"><div class="sheet" id="sheet" style="position:relative">
+  <button class="closeX" id="modalClose">×</button><div id="sheetBody"></div>
+</div></div>
+<div class="toast" id="toast"></div>
+
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
