@@ -67,9 +67,10 @@ h3{font-size:16px;color:var(--accent);margin:22px 0 10px}
 border-radius:var(--card-radius);padding:16px 18px;box-shadow:var(--card-shadow)}
 .card:hover{border-color:#93c5fd}
 .title{font-size:16px;font-weight:700;line-height:1.55;overflow-wrap:anywhere}
-.title a{color:var(--ink);text-decoration:none}
+.title a{color:var(--ink);text-decoration:none;cursor:pointer}
 .title a:hover{color:var(--accent);text-decoration:underline}
-a{overflow-wrap:anywhere;word-break:break-word}
+a{overflow-wrap:anywhere;word-break:break-word;cursor:pointer}
+a:hover{text-decoration:underline}
 .badge{display:inline-block;background:var(--badge-bg);color:var(--badge-ink);
 border-radius:999px;padding:1px 9px;font-size:12px;font-weight:700;margin:0 2px}
 .brief{color:var(--muted);line-height:1.75;margin:8px 0 0;font-size:14px;

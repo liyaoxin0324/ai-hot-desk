@@ -352,6 +352,51 @@ def set_article_flag(article_id, favorite=None, read=None, read_later=None, prog
     return row or (0, None)
 
 
+def set_articles_read(article_ids, read=True, exempt_favorite=True):
+    """v1.6.5 一键已读/撤销：批量标记，返回实际变更的 id 列表。
+
+    exempt_favorite 时收藏与稍后读豁免（与已看移出主页的豁免口径一致），
+    已是目标状态的条目不重复计入，撤销时只恢复本次真正改动的条目。
+    """
+    ids = [str(i) for i in dict.fromkeys(article_ids or []) if i]
+    if not ids:
+        return []
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    changed = []
+    stamp = now_cst().isoformat(timespec="seconds") if read else None
+    for i in range(0, len(ids), 400):
+        chunk = ids[i:i + 400]
+        marks = ",".join("?" * len(chunk))
+        cond = "read_at IS NULL" if read else "read_at IS NOT NULL"
+        if read and exempt_favorite:
+            cond += " AND coalesce(favorite,0)=0 AND coalesce(read_later,0)=0"
+        rows = conn.execute(
+            f"SELECT id FROM articles WHERE id IN ({marks}) AND {cond}",
+            chunk).fetchall()
+        hit = [r[0] for r in rows]
+        if hit:
+            conn.execute(
+                f"UPDATE articles SET read_at=? WHERE id IN ({','.join('?' * len(hit))})",
+                [stamp] + hit)
+            changed.extend(hit)
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def normalize_search_history(history, keyword="", limit=12):
+    """v1.6.5 搜索历史：新词置顶、去重、截断；keyword 为空时只清洗旧历史。"""
+    out = []
+    kw = (keyword or "").strip()
+    for item in ([kw] if kw else []) + list(history or []):
+        item = str(item or "").strip()
+        if item and item not in out:
+            out.append(item)
+        if len(out) >= max(1, int(limit)):
+            break
+    return out
+
+
 # ---------------- v1.6.0：来源质量/归档/数据占用 ----------------
 def source_quality(min_count=3):
     """按来源统计质量分：平均分、精选率、收藏率合成 0-100，低质来源自动降权系数。

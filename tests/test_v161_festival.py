@@ -64,7 +64,7 @@ class DesktopV161Test(unittest.TestCase):
             cls.src = f.read()
 
     def test_version_and_card_wiring(self):
-        self.assertIn('APP_VERSION = "1.6.4"', self.src)
+        self.assertIn('APP_VERSION = "1.6.5"', self.src)
         self.assertIn("def show_festival_card", self.src)
         self.assertIn("def festival_preview_dialog", self.src)
         self.assertIn("festival_fx", self.src)          # 特效可关

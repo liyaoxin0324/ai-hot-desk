@@ -13,11 +13,11 @@ SRC = open(os.path.join(ROOT, "desktop_app.py"), encoding="utf-8").read()
 
 class TestSourceWiring(unittest.TestCase):
     def test_version(self):
-        self.assertIn('APP_VERSION = "1.6.4"', SRC)
+        self.assertIn('APP_VERSION = "1.6.5"', SRC)
 
     def test_hide_viewed(self):
         self.assertIn("hide_viewed", SRC)
-        self.assertIn("已看过的新闻移出主页", SRC)
+        self.assertIn("打开原文/一键已读后移出主页", SRC)
         self.assertIn('("✓ 已读", "已读内容")', SRC)
         self.assertIn("恢复到主页（标为未读）", SRC)
         self.assertIn("_mark_viewed", SRC)

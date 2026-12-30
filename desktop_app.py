@@ -30,7 +30,9 @@ except Exception:
     planner_core = media_tools = festival_cards = None
 from weread_qr import WereadQRLogin
 
-APP_VERSION = "1.6.4"
+APP_VERSION = "1.6.5"
+PAGE_SIZES = (10, 20, 50)  # v1.6.5 每页条数档位，默认 10
+HOVER_TIP_DELAY_MS = 800   # v1.6.5 悬停摘要防抖延迟（停稳才出，不跟手乱闪）
 STATE_CN = {"idle": "空闲", "running": "运行中", "done": "已完成", "error": "出错"}
 THEMES = {
     "light": dict(BG="#EEF2F7", CARD="#FFFFFF", BORDER="#DCE4EF", LINE="#E6EDF5",
@@ -231,14 +233,24 @@ class App:
         self._tip_after = None
         self._pbar_running = False
         self._last_log_text = ""
-        self._page = 0            # v1.6.0 列表分页（每页 100，400 条不卡）
+        self._page = 0            # 列表分页（v1.6.5 默认每页 10 条，可调 10/20/50）
+        _ps = core.get_cfg().get("page_size", 10)
+        self._page_size = _ps if _ps in PAGE_SIZES else 10
         self._page_total = 0
+        self._refresh_after = None   # v1.6.5 刷新定时链单例，防恢复窗口时叠加多条
+        self._was_hidden = False     # v1.6.5 任务栏/托盘恢复黑闪修复
+        self._last_bulk_read = []    # v1.6.5 一键已读撤销
+        self._search_history = core.normalize_search_history(
+            core.get_cfg().get("search_history", []))
         self._cover_imgs = {}     # 封面 PhotoImage 强引用防回收
         self._theme_listeners = []  # v1.6.1 子窗口主题即时跟随回调
         self._festival_imgs = {}
         self._density = core.get_cfg().get("card_density", "comfort")
         self._show_splash()  # 启动骨架屏：先画主题色界面，避免模块全黑慢启动
         self._build_ui()
+        # v1.6.5 从任务栏/托盘恢复时丝滑重绘，防一瞬间黑模块
+        self.root.bind("<Map>", self._on_root_map)
+        self.root.bind("<Unmap>", self._on_root_unmap)
         self._splash.lift()
         self.root.after(900, self._hide_splash)
         self._sync_view_buttons()
@@ -351,6 +363,63 @@ class App:
                     pass
         fade()
 
+    # ---------------- v1.6.5 窗口恢复丝滑重绘（防黑模块） ----------------
+    def _on_root_unmap(self, event):
+        if event.widget is self.root:
+            self._was_hidden = True
+            self._hide_tip()
+
+    def _on_root_map(self, event):
+        """从任务栏/托盘恢复：主题底色预填+淡入+延迟刷新，避免黑块一闪。
+
+        根因：Windows 下 Tk 窗口恢复时子控件（Treeview/Canvas）重绘慢于
+        窗口映射，未绘制区先以黑色呈现；旧版恢复时还立即 refresh_ui
+        全量查询重建并叠加新的 2 秒刷新链，黑闪更明显。
+        """
+        if event.widget is not self.root or not getattr(self, "_was_hidden", False):
+            return
+        self._was_hidden = False
+        self._smooth_repaint()
+
+    def _smooth_repaint(self):
+        try:
+            self.root.configure(bg=BG)  # 主题底色预填，未重绘区不再是黑
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        # 轻微淡入掩盖子控件逐个重绘的过程（不支持 alpha 的平台直接跳过）
+        def fade(alpha=0.86):
+            try:
+                if alpha >= 1.0:
+                    self.root.attributes("-alpha", 1.0)
+                    return
+                self.root.attributes("-alpha", alpha)
+                self.root.after(24, lambda: fade(min(1.0, alpha + 0.07)))
+            except Exception:
+                pass
+        fade()
+        # 恢复瞬间不全量刷新，等首帧画完再走单例刷新链
+        if getattr(self, "_refresh_after", None):
+            try:
+                self.root.after_cancel(self._refresh_after)
+            except Exception:
+                pass
+        self._refresh_after = self.root.after(420, self.refresh_ui)
+
+    def _restore_window_smooth(self):
+        """托盘/任务栏恢复统一入口：先映射+主题底色，再淡入延迟刷新。"""
+        try:
+            self.root.configure(bg=BG)
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        # <Map> 若已触发会走 _smooth_repaint；这里兜底（已映射时 Map 不再发）
+        if not getattr(self, "_was_hidden", False):
+            self._smooth_repaint()
+
     # ---------------- UI 构建 ----------------
     def _configure_styles(self):
         style = ttk.Style(self.root)
@@ -448,7 +517,7 @@ class App:
         self._hide_viewed_var = tk.BooleanVar(
             value=bool(core.get_cfg().get("hide_viewed", True)))
         mset.add_checkbutton(
-            label="已看过的新闻移出主页（收藏/稍后读保留）",
+            label="打开原文/一键已读后移出主页（悬停不算，收藏/稍后读保留）",
             variable=self._hide_viewed_var,
             command=lambda: (core.save_cfg(
                 {"hide_viewed": bool(self._hide_viewed_var.get())}),
@@ -583,12 +652,18 @@ class App:
 
         tk.Label(bar2, text="搜索", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
         self.v_search = tk.StringVar()
-        se = ttk.Entry(bar2, textvariable=self.v_search, width=17)
+        # v1.6.5 搜索历史下拉：回车/选中历史词才记入历史，点击即复搜全历史文章
+        se = ttk.Combobox(bar2, textvariable=self.v_search, width=17,
+                          values=tuple(getattr(self, "_search_history", [])))
         se.pack(side="left", padx=(6, 8))
-        se.bind("<KeyRelease>", lambda e: self.refresh_articles(force=True))
+        se.bind("<KeyRelease>", lambda e: self._search_debounce())
+        se.bind("<Return>", lambda e: self._commit_search())
+        se.bind("<<ComboboxSelected>>", lambda e: self._commit_search())
         self.search_entry = se
         ttk.Button(bar2, text="清空", style="Soft.TButton",
-                   command=lambda: (self.v_search.set(""), self.refresh_articles(force=True))).pack(side="left")
+                   command=lambda: (self.v_search.set(""), self._page_reset_refresh())).pack(side="left")
+        ttk.Button(bar2, text="清历史", style="Soft.TButton",
+                   command=self._clear_search_history).pack(side="left", padx=(6, 0))
         self.v_card = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar2, text="卡片视图", variable=self.v_card,
                         command=lambda: self.refresh_articles(force=True)).pack(side="left", padx=(10, 0))
@@ -621,9 +696,13 @@ class App:
         lh.pack(fill="x", padx=16, pady=(14, 8))
         tk.Label(lh, text="热点列表", bg=CARD, fg=FG,
                  font=("Microsoft YaHei UI", 11, "bold")).pack(side="left")
-        tk.Label(lh, text="悬停/双击看过即移出主页 · ✓已读可恢复", bg=CARD, fg=MUTED,
+        ttk.Button(lh, text="✓ 一键已读", style="Soft.TButton",
+                   command=self.mark_page_read).pack(side="left", padx=(12, 0))
+        self._btn_undo_read = ttk.Button(lh, text="撤销已读", style="Soft.TButton",
+                                         command=self.undo_bulk_read)
+        tk.Label(lh, text="悬停看摘要 · 双击开原文", bg=CARD, fg=MUTED,
                  font=("Microsoft YaHei UI", 9)).pack(side="right")
-        # v1.6.0 分页控件（每页 100 条）
+        # v1.6.5 分页控件（默认每页 10 条，可调 10/20/50）+ 一键已读/撤销
         self._page_lbl = tk.Label(lh, text="", bg=CARD, fg=MUTED,
                                   font=("Microsoft YaHei UI", 9))
         ttk.Button(lh, text="下一页 ›", style="Soft.TButton",
@@ -631,6 +710,13 @@ class App:
         self._page_lbl.pack(side="right")
         ttk.Button(lh, text="‹ 上一页", style="Soft.TButton",
                    command=lambda: self._turn_page(-1)).pack(side="right", padx=(10, 6))
+        self._v_page_size = tk.StringVar(value=str(getattr(self, "_page_size", 10)))
+        _ps_cb = ttk.Combobox(lh, textvariable=self._v_page_size, state="readonly",
+                              width=4, values=tuple(str(s) for s in PAGE_SIZES))
+        _ps_cb.pack(side="right", padx=(2, 0))
+        _ps_cb.bind("<<ComboboxSelected>>", lambda e: self._set_page_size())
+        tk.Label(lh, text="每页", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="right", padx=(10, 2))
 
         cols = ("score", "source", "title", "published")
         self.tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
@@ -652,13 +738,8 @@ class App:
         self.lbl_empty = tk.Label(left, text="🌱 这里还空着\n点「立即采集」抓取今日热点，或切换上方视图看看",
                                   bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 11), justify="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        # 真实用户点击/键盘切换才算看过（程序自动选中不算）
-        self.tree.bind("<ButtonRelease-1>", lambda e: self._mark_viewed(
-            self.tree.identify_row(e.y), refresh_delay=2500))
-        self.tree.bind("<KeyRelease-Up>", lambda e: self._mark_viewed(
-            (self.tree.selection() or [None])[0], refresh_delay=2500))
-        self.tree.bind("<KeyRelease-Down>", lambda e: self._mark_viewed(
-            (self.tree.selection() or [None])[0], refresh_delay=2500))
+        # v1.6.5 单击查看详情/键盘切换/悬停都不标已读；已读仅双击打开
+        # 原文、一键已读、右键「标为已读」等明确操作触发。
         self.tree.bind("<Double-1>", lambda e: self.open_url())
         self.tree.bind("<Motion>", self._on_motion)
         self.tree.bind("<Leave>", lambda e: self._hide_tip())
@@ -975,8 +1056,9 @@ class App:
                 pass
             try:
                 if self.root.state() == "iconic":
-                    self.root.deiconify()
-                self.root.lift()
+                    self._restore_window_smooth()
+                else:
+                    self.root.lift()
             except Exception:
                 pass
             cfg = core.get_cfg()
@@ -1030,32 +1112,60 @@ class App:
                      if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC")
         else:
             order = "ORDER BY score DESC, created_at DESC" if self.v_sort.get() == "按评分优先" else "ORDER BY rowid DESC"
-        # v1.6.4 已看过移出主页：精选/全部/热搜/视频/公众号/关键词视图隐藏已读，
-        # 收藏与稍后读豁免（不误删）；收藏/未读/已读/稍后读视图本身不隐藏。
-        if core.get_cfg().get("hide_viewed", True) and not mode.startswith(
-                ("我的收藏", "未读", "已读", "稍后读")):
-            hide = ("(read_at IS NULL OR coalesce(favorite,0)=1 "
-                    "OR coalesce(read_later,0)=1)")
-            where = f"{where} AND {hide}" if where else f"WHERE {hide}"
-        conn = sqlite3.connect(core.DB_PATH, timeout=30)
-        rows = conn.execute(
-            f"SELECT id,score,source,title,published,url,summary,body,source_type,heat,analyzed,favorite,read_at,cover,coalesce(read_later,0) "
-            f"FROM articles {where} {order} LIMIT 500", params).fetchall()
-        conn.close()
+        cols = ("id,score,source,title,published,url,summary,body,source_type,"
+                "heat,analyzed,favorite,read_at,cover,coalesce(read_later,0)")
         kw = self.v_search.get().strip()
+        conn = sqlite3.connect(core.DB_PATH, timeout=30)
         if kw:
+            # v1.6.5 关键词搜索走全历史范围：不受当前视图/已读隐藏/LIMIT 500
+            # 截断限制，历史文章（含已读、关键词订阅命中）都能搜到。
+            # 旧版先按视图取 500 条再过滤，老文章根本进不了候选集。
             ids = None
             if search_trends is not None:
                 try:
-                    res = search_trends.search(core.DB_PATH, kw, limit=1000)
+                    res = search_trends.search(core.DB_PATH, kw, limit=2000)
                     ids = {r["id"] for r in res.get("results", [])}
                 except Exception:
                     ids = None
             if ids is not None:
-                rows = [r for r in rows if r[0] in ids]
+                # 关键词订阅命中标记也算命中（kw_hit 含订阅词）
+                try:
+                    ids |= {r[0] for r in conn.execute(
+                        "SELECT id FROM articles WHERE kw_hit LIKE ?",
+                        (f"%{kw}%",)).fetchall()}
+                except Exception:
+                    pass
+                rows = []
+                id_list = list(ids)
+                for i in range(0, len(id_list), 400):
+                    chunk = id_list[i:i + 400]
+                    rows.extend(conn.execute(
+                        f"SELECT {cols} FROM articles "
+                        f"WHERE id IN ({','.join('?' * len(chunk))}) {order}",
+                        chunk).fetchall())
+                if self.v_sort.get() == "按评分优先":
+                    rows.sort(key=lambda r: -((r[1] or 0)))
+                else:
+                    rows.sort(key=lambda r: str(r[4] or ""), reverse=True)
             else:
-                k = kw.lower()
-                rows = [r for r in rows if k in f"{r[3]}\n{r[2]}\n{r[6] or ''}".lower()]
+                like = f"%{kw}%"
+                rows = conn.execute(
+                    f"SELECT {cols} FROM articles WHERE title LIKE ? OR source LIKE ? "
+                    f"OR summary LIKE ? OR body LIKE ? OR coalesce(kw_hit,'') LIKE ? "
+                    f"{order} LIMIT 2000",
+                    (like, like, like, like, like)).fetchall()
+        else:
+            # v1.6.4 已看过移出主页：精选/全部/热搜/视频/公众号/关键词视图隐藏已读，
+            # 收藏与稍后读豁免（不误删）；收藏/未读/已读/稍后读视图本身不隐藏。
+            if core.get_cfg().get("hide_viewed", True) and not mode.startswith(
+                    ("我的收藏", "未读", "已读", "稍后读")):
+                hide = ("(read_at IS NULL OR coalesce(favorite,0)=1 "
+                        "OR coalesce(read_later,0)=1)")
+                where = f"{where} AND {hide}" if where else f"WHERE {hide}"
+            rows = conn.execute(
+                f"SELECT {cols} FROM articles {where} {order} LIMIT 500",
+                params).fetchall()
+        conn.close()
         # v1.6.0 来源质量降权：按评分排序时乘来源权重（样本不足不降权）
         if self.v_sort.get() == "按评分优先":
             try:
@@ -1065,9 +1175,11 @@ class App:
                 pass
         rows = rows[:400]
         self._page_total = len(rows)
-        page = max(0, min(getattr(self, "_page", 0), max(0, (len(rows) - 1) // 100)))
+        size = getattr(self, "_page_size", 10) or 10
+        page = max(0, min(getattr(self, "_page", 0),
+                          max(0, (len(rows) - 1) // size)))
         self._page = page
-        return rows[page * 100:(page + 1) * 100]
+        return rows[page * size:(page + 1) * size]
 
     def set_view(self, value):
         """切换顶部视图（分段控件）。"""
@@ -1084,6 +1196,14 @@ class App:
                           fg=ACCENT if active else MUTED)
 
     def refresh_ui(self):
+        # v1.6.5 单例刷新链：外部调用先取消旧定时，避免恢复窗口/弹窗后
+        # 叠加多条 2 秒刷新链反复重建列表（黑闪/闪烁帮凶）。
+        if getattr(self, "_refresh_after", None):
+            try:
+                self.root.after_cancel(self._refresh_after)
+            except Exception:
+                pass
+            self._refresh_after = None
         try:
             st = dict(core.STATUS)
             conn = sqlite3.connect(core.DB_PATH, timeout=30)
@@ -1138,7 +1258,7 @@ class App:
                 pass
         except Exception:
             pass
-        self.root.after(2000, self.refresh_ui)
+        self._refresh_after = self.root.after(2000, self.refresh_ui)
 
     def refresh_articles(self, force=False):
         rows = self.query_articles()
@@ -1150,8 +1270,10 @@ class App:
         total = getattr(self, "_page_total", len(rows))
         self.lbl_count.configure(text=f"共 {total} 条")
         if hasattr(self, "_page_lbl"):
-            pages = max(1, (total + 99) // 100)
-            self._page_lbl.configure(text=f"第 {self._page + 1}/{pages} 页")
+            size = getattr(self, "_page_size", 10) or 10
+            pages = max(1, (total + size - 1) // size)
+            self._page_lbl.configure(
+                text=f"第 {self._page + 1}/{pages} 页 · 每页 {size} 条")
         try:
             if rows:
                 self.lbl_empty.place_forget()
@@ -1269,33 +1391,53 @@ class App:
         self.detail.configure(state="disabled")
 
     def _on_motion(self, event):
+        """v1.6.5 悬停只展示摘要总结：停稳 800ms 才出浮层，快速划过不闪；
+        已显示时换行也要等停稳才切换内容，旧浮层保持稳定不跟手刷新；
+        悬停不标已读、不移出主页。"""
         row_id = self.tree.identify_row(event.y)
-        if self._tip and getattr(self, "_tip_row", None) == row_id:
-            return  # 仍悬停同一行，保持摘要浮层，不反复销毁/刷新
-        self._hide_tip()
+        if getattr(self, "_tip_row", None) == row_id and (self._tip or self._tip_after):
+            return  # 同一行：浮层/待显示保持不变
+        if self._tip_after:
+            try:
+                self.root.after_cancel(self._tip_after)
+            except Exception:
+                pass
+            self._tip_after = None
+        self._tip_row = row_id
         if not row_id:
+            self._hide_tip()
             return
-        self._tip_after = self.root.after(450, lambda: self._show_tip(row_id, event.x_root, event.y_root))
+        x, y = event.x_root, event.y_root
+        self._tip_after = self.root.after(
+            HOVER_TIP_DELAY_MS, lambda: self._show_tip(row_id, x, y))
 
     def _show_tip(self, row_id, x, y):
+        self._tip_after = None
+        if getattr(self, "_tip_row", None) != row_id:
+            return  # 鼠标已移走，防抖取消
         r = self.art_map.get(row_id)
         if not r or not self.root.winfo_exists():
             return
+        if self._tip:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
         tip = tk.Toplevel(self.root)
         tip.overrideredirect(True)
         tip.attributes("-topmost", True)
         frame = tk.Frame(tip, bg=TIP_BG, highlightbackground=TIP_FG, highlightthickness=1)
         frame.pack()
-        tk.Label(frame, text=r[3], bg=TIP_BG, fg=FG, font=FONT_BOLD, wraplength=520, justify="left").pack(anchor="w", padx=10, pady=(8, 4))
-        s = (r[6] or "")[:260]
-        if s:
-            tk.Label(frame, text=s, bg=TIP_BG, fg=MUTED, font=("Microsoft YaHei UI", 9), wraplength=520, justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+        # 只展示摘要总结（不重复标题），无摘要时给明确提示
+        s = (r[6] or "").strip()[:320] or "暂无摘要总结，双击打开原文查看。"
+        tk.Label(frame, text=s, bg=TIP_BG, fg=FG,
+                 font=("Microsoft YaHei UI", 9), wraplength=520,
+                 justify="left").pack(anchor="w", padx=10, pady=8)
         tip.geometry(f"+{x + 14}+{y + 16}")
         self._tip = tip
-        # 悬停看过摘要即标记已读，鼠标移开后移出主页（收藏/稍后读豁免）
-        self._tip_viewed_id = row_id
         self._tip_row = row_id
-        self._mark_viewed(row_id)
+        # 注意：悬停不调用 _mark_viewed，已读仅明确操作触发
 
     def _hide_tip(self):
         if self._tip_after:
@@ -1304,16 +1446,13 @@ class App:
             except Exception:
                 pass
             self._tip_after = None
+        self._tip_row = None
         if self._tip:
             try:
                 self._tip.destroy()
             except Exception:
                 pass
             self._tip = None
-            if getattr(self, "_tip_viewed_id", None):
-                self._tip_viewed_id = None
-                if core.get_cfg().get("hide_viewed", True):
-                    self.root.after(1200, lambda: self.refresh_articles(force=True))
 
 
     # ---------------- v1.5.3：卡片视图/源管理/健康/周报 ----------------
@@ -1321,7 +1460,7 @@ class App:
         # 签名未变不重绘：refresh_ui 每 2 秒调用，旧版全量销毁重建导致右侧白条闪烁
         sig = (self.theme, getattr(self, "_density", "comfort"),
                tuple((r[0], r[1], r[3], r[11] if len(r) > 11 else 0)
-                     for r in rows[:60]))
+                     for r in rows))  # v1.6.5 分页后每页最多 10/20/50
         if getattr(self, "_card_sig", None) == sig and getattr(self, "_card_frame", None) is not None:
             self._card_frame.place(x=8, y=52, relwidth=0.985, relheight=0.92)
             self._card_frame.lift()
@@ -1363,7 +1502,7 @@ class App:
         self._card_inner.columnconfigure(1, weight=1, uniform="cards")
         compact = getattr(self, "_density", "comfort") == "compact"
         head_h = 40 if compact else 64
-        for i, r in enumerate(rows[:60]):
+        for i, r in enumerate(rows):
             card = tk.Frame(self._card_inner, bg=CARD, highlightbackground=BORDER,
                             highlightthickness=1, cursor="hand2")
             card.grid(row=i // 2, column=i % 2, sticky="nsew",
@@ -1394,7 +1533,7 @@ class App:
                         self.tree.selection_set(rid)
                     except Exception:
                         pass
-                    self.on_select(mark_viewed=True)
+                    self.on_select(mark_viewed=False)  # v1.6.5 单击不标已读
             def _open(_e=None, rid=r[0]):
                 _pick()
                 self.open_url()
@@ -2578,9 +2717,92 @@ class App:
         except Exception:
             pass
 
+    # ---------------- v1.6.5 搜索历史 ----------------
+    def _page_reset_refresh(self):
+        self._page = 0
+        self.refresh_articles(force=True)
+
+    def _search_debounce(self):
+        """输入防抖：停顿 350ms 才查，避免逐字全库搜索卡顿闪烁。"""
+        if getattr(self, "_search_after", None):
+            try:
+                self.root.after_cancel(self._search_after)
+            except Exception:
+                pass
+        self._search_after = self.root.after(350, self._page_reset_refresh)
+
+    def _commit_search(self):
+        """回车/点选历史词：记入搜索历史并立即复搜（全历史范围）。"""
+        kw = self.v_search.get().strip()
+        if kw:
+            self._search_history = core.normalize_search_history(
+                getattr(self, "_search_history", []), kw)
+            core.save_cfg({"search_history": self._search_history})
+            try:
+                self.search_entry.configure(values=tuple(self._search_history))
+            except Exception:
+                pass
+        self._page_reset_refresh()
+
+    def _clear_search_history(self):
+        self._search_history = []
+        core.save_cfg({"search_history": []})
+        try:
+            self.search_entry.configure(values=())
+        except Exception:
+            pass
+        self.lbl_running_hint.configure(text="搜索历史已清除", fg=MUTED)
+
     def _turn_page(self, delta):
-        pages = max(1, (getattr(self, "_page_total", 0) + 99) // 100)
+        size = getattr(self, "_page_size", 10) or 10
+        pages = max(1, (getattr(self, "_page_total", 0) + size - 1) // size)
         self._page = max(0, min(pages - 1, self._page + delta))
+        self.refresh_articles(force=True)
+
+    def _set_page_size(self):
+        try:
+            size = int(self._v_page_size.get())
+        except Exception:
+            size = 10
+        self._page_size = size if size in PAGE_SIZES else 10
+        core.save_cfg({"page_size": self._page_size})
+        self._page = 0
+        self.refresh_articles(force=True)
+
+    # ---------------- v1.6.5 一键已读 ----------------
+    def mark_page_read(self):
+        """当前页一键全部已读（收藏/稍后读豁免），可撤销。"""
+        ids = [r[0] for r in getattr(self, "art_map", {}).values()
+               if not (len(r) > 12 and r[12])]
+        if not ids:
+            self.lbl_running_hint.configure(text="当前页没有未读条目", fg=MUTED)
+            return
+        if not messagebox.askyesno(
+                "一键已读",
+                f"把当前页 {len(ids)} 条标为已读并移出主页？\n"
+                "收藏与稍后读不受影响，之后可点「撤销已读」恢复。"):
+            return
+        changed = core.set_articles_read(ids, read=True)
+        self._last_bulk_read = changed
+        try:
+            self._btn_undo_read.pack(side="left", padx=(6, 0))
+        except Exception:
+            pass
+        self.lbl_running_hint.configure(
+            text=f"已标记 {len(changed)} 条为已读（收藏/稍后读豁免）", fg=ACCENT)
+        self.refresh_articles(force=True)
+
+    def undo_bulk_read(self):
+        ids = getattr(self, "_last_bulk_read", [])
+        if not ids:
+            return
+        core.set_articles_read(ids, read=False)
+        self._last_bulk_read = []
+        try:
+            self._btn_undo_read.pack_forget()
+        except Exception:
+            pass
+        self.lbl_running_hint.configure(text="已撤销一键已读，条目回到主页", fg=ACCENT)
         self.refresh_articles(force=True)
 
     def set_density(self, density):
@@ -2671,6 +2893,9 @@ class App:
         m.add_command(label="稍后读 / 移出稍后读", command=self.toggle_read_later)
         m.add_command(label="存入学习收藏", command=self.save_to_learning)
         m.add_command(label="加入今日待办", command=self.article_to_todo)
+        m.add_command(label="标为已读（移出主页）",
+                      command=lambda: self.cur_row and self._mark_viewed(
+                          self.cur_row[0], refresh_delay=300))
         m.add_command(label="恢复到主页（标为未读）", command=self.restore_unread)
         m.tk_popup(event.x_root, event.y_root)
 
@@ -3113,9 +3338,17 @@ class App:
             return None
 
         def _on_text_click(event):
+            # v1.6.5 单击/双击都打开原文：双击会先触发 Button-1 再触发
+            # Double-Button-1，用同 URL 800ms 去重防开两个标签页；
+            # 返回 break 阻止只读 Text 的选中文本吞掉第二次点击。
             url = _link_url_at(event)
             if not url:
                 return None
+            now = time.time()
+            if (state.get("last_url") == url
+                    and now - state.get("last_open_ts", 0) < 0.8):
+                return "break"
+            state["last_url"], state["last_open_ts"] = url, now
             opener = getattr(platform_utils, "open_in_browser", None) or webbrowser.open
             try:
                 opener(url)
@@ -3127,6 +3360,7 @@ class App:
             t.configure(cursor="hand2" if _link_url_at(event) else "")
 
         t.bind("<Button-1>", _on_text_click)
+        t.bind("<Double-Button-1>", _on_text_click)
         t.bind("<Motion>", _on_text_motion)
 
         _inline_re = re.compile(
@@ -3277,6 +3511,8 @@ class App:
         ttk.Button(bar_row2, text="复制 Markdown", command=copy_md).pack(side="left", padx=6)
         ttk.Button(bar_row2, text="打开所在目录",
                    command=lambda: platform_utils.open_path(core.REPORT_DIR)).pack(side="left")
+        tk.Label(bar_row2, text="链接单击/双击均可打开原文", bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="right")
         with open(p, encoding="utf-8") as _f:
             render_md(_f.read())
 
@@ -4589,14 +4825,8 @@ class App:
             pass
 
     def show_from_tray(self):
-        """从托盘恢复主窗口。"""
-        try:
-            self.root.deiconify()
-            self.root.lift()
-            self.root.focus_force()
-            self.refresh_ui()
-        except Exception:
-            pass
+        """从托盘/任务栏恢复主窗口（v1.6.5 丝滑重绘，防黑模块）。"""
+        self._restore_window_smooth()
 
     def hide_to_tray(self):
         """隐藏主窗口到系统托盘（继续在后台采集与定时推送）。"""
